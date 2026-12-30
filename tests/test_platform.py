@@ -446,3 +446,71 @@ def test_verification_queue_deduplication_and_leading_decimal() -> None:
     assert "PATH-04" in ids  # DOL WOW
 
 
+def test_form_prefill_js_and_state_filtered_capture() -> None:
+    from unclaimed_platform.portal_queue import (
+        QueuePortalItem,
+        build_form_prefill_js,
+        parse_captured_visible_rows,
+    )
+
+    js = build_form_prefill_js("Chad", "Bruce")
+    assert '"Chad"' in js
+    assert '"Bruce"' in js
+    assert "city" in js.lower()  # Explicitly excluded so City stays blank for broad search
+    assert r"all\s*states" in js.lower()
+
+    q = validate_name_input("Chad", "Bruce")
+    hub = QueuePortalItem(
+        source_id="MISSINGMONEY-HUB",
+        title="MissingMoney.com",
+        url="https://missingmoney.com/app/claim-search",
+        scope_badge="MULTI-STATE",
+        hint="",
+    )
+    sample_visible_rows = [
+        {
+            "owner name": "BRUCE, CHAD A.",
+            "amount": "$0.05",
+            "holder": "Acme Bank",
+            "state": "TX",
+            "property id": "TX-101",
+            "_cells": ["BRUCE, CHAD A.", "$0.05", "Acme Bank", "TX", "TX-101"],
+        },
+        {
+            "owner name": "Ch\nad Bruce",
+            "amount": "Over $100",
+            "holder": "Pacific Utility",
+            "state": "FL",
+            "property id": "FL-202",
+            "_cells": ["Ch\nad Bruce", "Over $100", "Pacific Utility", "FL", "FL-202"],
+        },
+        {
+            "owner name": "CHAD BRUCE CARPET CITY",
+            "amount": "$500.00",
+            "holder": "Corp",
+            "state": "TX",
+            "property id": "TX-303",
+            "_cells": ["CHAD BRUCE CARPET CITY", "$500.00", "Corp", "TX", "TX-303"],
+        },
+    ]
+
+    # When user selected ONLY TX in the app, FL is filtered out and TX exact match ($0.05) is kept
+    accepted_tx, rej_name, filt_state = parse_captured_visible_rows(
+        q, hub, "https://missingmoney.com/app/claim-search", sample_visible_rows, allowed_state_codes={"TX"}
+    )
+    assert len(accepted_tx) == 1
+    assert accepted_tx[0].source_id == "STATE-TX"
+    assert accepted_tx[0].valuation.exact_amount == Decimal("0.05")
+    assert rej_name == 1
+    assert filt_state == 1
+
+    # When user selected ALL states (allowed_state_codes=None), BOTH TX and character-wrapped FL match
+    accepted_all, rej_name2, filt_state2 = parse_captured_visible_rows(
+        q, hub, "https://missingmoney.com/app/claim-search", sample_visible_rows, allowed_state_codes=None
+    )
+    assert len(accepted_all) == 2
+    assert rej_name2 == 1
+    assert filt_state2 == 0
+
+
+

@@ -656,6 +656,12 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
         self.profile_combo.set(target_profile)
 
         src_arg = ",".join(s.source_id for s in selected)
+        selected_state_codes = [s.state_code for s in selected if s.scope == "STATE" and s.state_code]
+        if len(selected_state_codes) == len(US_STATE_SOURCES) or not selected_state_codes:
+            states_arg = "ALL"
+        else:
+            states_arg = ",".join(selected_state_codes)
+
         cmd = [
             sys.executable,
             "-m",
@@ -668,6 +674,8 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
             target_profile,
             "--sources",
             src_arg,
+            "--selected-states",
+            states_arg,
         ]
         proc = subprocess.Popen(cmd)
 
