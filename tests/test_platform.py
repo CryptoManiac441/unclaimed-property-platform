@@ -1,0 +1,333 @@
+"""
+Comprehensive Automated Verification Suite for the Unclaimed Property Platform.
+"""
+
+from __future__ import annotations
+
+from decimal import Decimal
+
+import pytest
+
+from unclaimed_platform.difficulty import grade_claim_difficulty
+from unclaimed_platform.forms import generate_claim_affidavit_pdf_bytes
+from unclaimed_platform.gmail_sync import (
+    GmailClaimSyncService,
+    IncomingAgencyResponse,
+    build_pkce_auth_url,
+    classify_agency_response,
+)
+from unclaimed_platform.importer import import_records_from_csv_text, import_verified_record
+from unclaimed_platform.matching import match_owner_name, validate_name_input
+from unclaimed_platform.models import ClaimRecord, SortOrder, sort_claim_records
+from unclaimed_platform.money import format_usd, parse_and_valuate_amount
+from unclaimed_platform.registry import NON_STATE_45_PATHS, US_STATE_SOURCES
+from unclaimed_platform.vault import ClaimantProfile, EphemeralDocumentVault, EphemeralSessionStore, PreviousAddress
+
+
+# ---------------------------------------------------------------------------
+# 1. Registry Completeness (All 50 States + DC + PR + All 45 Query Paths)
+# ---------------------------------------------------------------------------
+def test_registry_has_all_50_states_and_all_45_paths() -> None:
+    state_codes = {s.state_code for s in US_STATE_SOURCES}
+    assert len(US_STATE_SOURCES) == 52  # 50 states + DC + PR
+    for code in ("AL", "AK", "CA", "NY", "TX", "FL", "WY", "DC", "PR"):
+        assert code in state_codes
+
+    assert len(NON_STATE_45_PATHS) == 45
+    numbers = [p.category_number for p in NON_STATE_45_PATHS]
+    assert numbers == list(range(1, 46))
+    assert "IRS" in NON_STATE_45_PATHS[0].name
+    assert "Digital & Intellectual Property" in NON_STATE_45_PATHS[44].name
+
+
+# ---------------------------------------------------------------------------
+# 2. Strict Name Validation & Exact Match + Character Wrap + Middle Name
+# ---------------------------------------------------------------------------
+def test_strict_name_input_validation() -> None:
+    q = validate_name_input("John", "Smith")
+    assert q.first_name == "John"
+    assert q.last_name == "Smith"
+
+    # Character wrap inside input field unwraps cleanly
+    q_wrapped = validate_name_input("Jo\nhn", "Sm-\nith")
+    assert q_wrapped.first_name == "John"
+    assert q_wrapped.last_name == "Smith"
+
+    # Must reject missing names, middle names in input, or invalid characters
+    with pytest.raises(ValueError):
+        validate_name_input("", "Smith")
+    with pytest.raises(ValueError):
+        validate_name_input("John Michael", "Smith")
+    with pytest.raises(ValueError):
+        validate_name_input("John", "Smith Jr")
+    with pytest.raises(ValueError):
+        validate_name_input("John123", "Smith")
+
+
+def test_exact_name_matching_middle_names_and_character_wraps() -> None:
+    q = validate_name_input("John", "Smith")
+
+    # Exact 2-name matches
+    assert match_owner_name(q, "John Smith").matched is True
+    assert match_owner_name(q, "SMITH, JOHN").matched is True
+    assert match_owner_name(q, "  john   smith  ").matched is True
+
+    # Allowed middle initial / middle name (max 3 tokens)
+    m_init = match_owner_name(q, "John A. Smith")
+    assert m_init.matched is True
+    assert m_init.matched_middle == "A"
+
+    m_mid = match_owner_name(q, "SMITH, JOHN ALEXANDER")
+    assert m_mid.matched is True
+    assert m_mid.matched_middle == "ALEXANDER"
+
+    # Character wraps on first name and last name
+    m_wrap1 = match_owner_name(q, "Jo\nhn Sm\nith")
+    assert m_wrap1.matched is True
+    assert m_wrap1.unwrapped_character_wrap is True
+
+    m_wrap2 = match_owner_name(q, "Jo-\nhn A. Sm-\nith")
+    assert m_wrap2.matched is True
+    assert m_wrap2.matched_middle == "A"
+
+    m_wrap3 = match_owner_name(q, "Jo\u00adhn Smith")
+    assert m_wrap3.matched is True
+
+    m_wrap4 = match_owner_name(q, "John\nSmith")
+    assert m_wrap4.matched is True
+
+    # Strict rejections: partial matches, wrong first/last, 4+ tokens
+    assert match_owner_name(q, "Jon Smith").matched is False
+    assert match_owner_name(q, "Johnny Smith").matched is False
+    assert match_owner_name(q, "John Smithson").matched is False
+    assert match_owner_name(q, "John A B Smith").matched is False
+    assert match_owner_name(q, "Smith John").matched is False
+
+
+# ---------------------------------------------------------------------------
+# 3. Exact Decimal Currency Precision & Transparent Undisclosed Estimation
+# ---------------------------------------------------------------------------
+def test_exact_decimal_precision_and_zero_filtering() -> None:
+    tiny = parse_and_valuate_amount("$0.01")
+    assert tiny.exact_amount == Decimal("0.01")
+    assert tiny.is_estimated is False
+    assert tiny.format_display_line() == "$0.01"
+
+    big = parse_and_valuate_amount("$12,345.67")
+    assert big.exact_amount == Decimal("12345.67")
+    assert big.format_display_line() == "$12,345.67"
+
+    # Verify exact decimal sum (no 0.1 + 0.2 float bug)
+    v1 = parse_and_valuate_amount("0.10")
+    v2 = parse_and_valuate_amount("0.20")
+    assert (v1.exact_amount + v2.exact_amount) == Decimal("0.30")
+    assert format_usd(v1.exact_amount + v2.exact_amount) == "$0.30"
+
+
+def test_undisclosed_and_bracketed_amount_estimation() -> None:
+    over_100 = parse_and_valuate_amount("Over $100", category_key="general_unclaimed")
+    assert over_100.exact_amount is None
+    assert over_100.is_estimated is True
+    assert over_100.estimated_amount is not None
+    assert over_100.estimated_amount > Decimal("100.00")
+
+    under_50 = parse_and_valuate_amount("Under $50", category_key="general_unclaimed")
+    assert under_50.is_estimated is True
+    assert Decimal("0.01") <= under_50.estimated_amount < Decimal("50.00")
+
+    rng = parse_and_valuate_amount("$100 - $500", category_key="payroll_wages")
+    assert rng.is_estimated is True
+    assert Decimal("100.00") <= rng.estimated_amount <= Decimal("500.00")
+
+    blank = parse_and_valuate_amount("", category_key="pension_retirement")
+    assert blank.is_estimated is True
+    assert blank.estimated_amount == Decimal("3400.00")
+    assert "PBGC" in blank.estimation_basis
+
+
+# ---------------------------------------------------------------------------
+# 4. Difficulty Grading & Ascending/Descending Sorting
+# ---------------------------------------------------------------------------
+def test_difficulty_grading_and_sorting() -> None:
+    easiest = grade_claim_difficulty(["drivers_license"])
+    easy = grade_claim_difficulty(["drivers_license", "ssn_card"])
+    moderate = grade_claim_difficulty(["drivers_license", "ssn_card", "proof_of_address"])
+    hard = grade_claim_difficulty(["drivers_license", "ssn_card", "proof_of_address", "notarized_affidavit"])
+    hardest = grade_claim_difficulty(
+        ["drivers_license", "ssn_card", "proof_of_address", "notarized_affidavit", "death_certificate", "probate_authority"]
+    )
+
+    assert easiest.tier == 1
+    assert easiest.score < easy.score < moderate.score < hard.score < hardest.score
+    assert hardest.tier == 5
+
+    q = validate_name_input("Jane", "Doe")
+    r_small_easy, _ = import_verified_record(
+        q, "STATE-CA", "Jane Doe", "Small Easy Refund", "$0.50", "https://claimit.ca.gov/r/1",
+        required_doc_keys=["drivers_license"],
+    )
+    r_large_hard, _ = import_verified_record(
+        q, "STATE-NY", "Jane M. Doe", "Large Hard Estate", "$4,500.25", "https://ouf.osc.ny.gov/r/2",
+        required_doc_keys=["drivers_license", "ssn_card", "proof_of_address", "notarized_affidavit", "probate_authority"],
+    )
+    r_mid_mod, _ = import_verified_record(
+        q, "STATE-TX", "DOE, JANE", "Medium Utility Deposit", "$125.00", "https://claimittexas.gov/r/3",
+        required_doc_keys=["drivers_license", "proof_of_address"],
+    )
+    assert r_small_easy and r_large_hard and r_mid_mod
+    items = [r_small_easy, r_large_hard, r_mid_mod]
+
+    # Amount Descending & Ascending
+    assert [c.property_id for c in sort_claim_records(items, SortOrder.AMOUNT_DESC)] == [
+        r_large_hard.property_id, r_mid_mod.property_id, r_small_easy.property_id
+    ]
+    assert [c.property_id for c in sort_claim_records(items, SortOrder.AMOUNT_ASC)] == [
+        r_small_easy.property_id, r_mid_mod.property_id, r_large_hard.property_id
+    ]
+
+    # Difficulty Descending (Hardest -> Easiest) & Ascending (Easiest -> Hardest)
+    assert [c.property_id for c in sort_claim_records(items, SortOrder.DIFFICULTY_DESC)] == [
+        r_large_hard.property_id, r_mid_mod.property_id, r_small_easy.property_id
+    ]
+    assert [c.property_id for c in sort_claim_records(items, SortOrder.DIFFICULTY_ASC)] == [
+        r_small_easy.property_id, r_mid_mod.property_id, r_large_hard.property_id
+    ]
+
+
+# ---------------------------------------------------------------------------
+# 5. RAM-Only Setup Wizard, Previous Address Auto-Match, PDF Form & Wipe
+# ---------------------------------------------------------------------------
+def test_wizard_address_matching_pdf_and_secure_wipe() -> None:
+    session = EphemeralSessionStore()
+    session.profile = ClaimantProfile(
+        first_name="Jane",
+        middle_name="M",
+        last_name="Doe",
+        date_of_birth="1985-04-12",
+        ssn_raw="123-45-6789",
+        drivers_license_number="D9998887",
+        drivers_license_state="CA",
+        phone="555-0100",
+        email="jane.doe@example.com",
+        current_street="100 Main St",
+        current_city="Seattle",
+        current_state="WA",
+        current_zip="98101",
+        previous_addresses=[
+            PreviousAddress("742 Evergreen Ter", "Austin", "TX", "78701", "2015-2019"),
+            PreviousAddress("500 Market St", "San Francisco", "CA", "94105", "2019-2023"),
+        ],
+    )
+    session.vault.upload_bytes("drivers_license", "dl.png", b"FAKE_DL_IMAGE_BYTES", "image/png")
+    session.vault.upload_bytes("ssn_card", "ssn.pdf", b"FAKE_SSN_BYTES", "application/pdf")
+
+    q = validate_name_input("Jane", "Doe")
+    ca_claim, _ = import_verified_record(
+        q, "STATE-CA", "Jane M. Doe", "CA Escrow Surplus", "$812.40", "https://claimit.ca.gov/123",
+        reported_address="500 Market St", reported_city="San Francisco", reported_state="CA", reported_zip="94105",
+        required_doc_keys=["drivers_license", "ssn_card", "notarized_affidavit"],
+    )
+    tx_claim, _ = import_verified_record(
+        q, "STATE-TX", "Jane Doe", "TX Utility Refund", "$45.10", "https://claimittexas.gov/456",
+        reported_address="742 Evergreen", reported_city="Austin", reported_state="TX", reported_zip="78701",
+        required_doc_keys=["drivers_license"],
+    )
+    assert ca_claim and tx_claim
+
+    matched_ca, _ = session.profile.match_previous_address_for_claim(ca_claim)
+    matched_tx, _ = session.profile.match_previous_address_for_claim(tx_claim)
+    assert matched_ca and matched_ca.state == "CA"
+    assert matched_tx and matched_tx.state == "TX"
+
+    # Generate PDF strictly in RAM
+    pdf_bytes, pdf_name = generate_claim_affidavit_pdf_bytes(ca_claim, session.profile, session.vault)
+    assert pdf_bytes.startswith(b"%PDF-1.")
+    assert pdf_name.endswith(".pdf")
+    assert len(pdf_bytes) > 1500
+
+    # Secure RAM wipe zeroes all document bytes and clears PII
+    dl_buf_ref = session.vault.get("drivers_license").content
+    stats = session.wipe_all()
+    assert stats["documents_wiped"] == 2
+    assert len(dl_buf_ref) == 0
+    assert session.profile.ssn_raw == ""
+    assert session.profile.previous_addresses == []
+
+
+# ---------------------------------------------------------------------------
+# 6. Gmail Human-in-the-Loop Gate, Automated Prepared Reply, & Zero-Port PKCE
+# ---------------------------------------------------------------------------
+def test_gmail_human_in_the_loop_and_prepared_reply() -> None:
+    auth_url, verifier = build_pkce_auth_url("test-client-id.apps.googleusercontent.com")
+    assert "urn%3Aietf%3Awg%3Aoauth%3A2.0%3Aoob" in auth_url
+    assert "localhost" not in auth_url
+    assert len(verifier) >= 43
+
+    gmail = GmailClaimSyncService()
+    profile = ClaimantProfile(
+        first_name="Jane", last_name="Doe", email="jane@example.com",
+        current_street="100 Main St", current_city="Seattle", current_state="WA", current_zip="98101",
+        previous_addresses=[PreviousAddress("500 Market St", "San Francisco", "CA", "94105")],
+    )
+    vault = EphemeralDocumentVault()
+    vault.upload_bytes("drivers_license", "dl.jpg", b"DL_BYTES", "image/jpeg")
+
+    q = validate_name_input("Jane", "Doe")
+    claim, _ = import_verified_record(
+        q, "STATE-CA", "Jane Doe", "Bank Balance", "$320.00", "https://claimit.ca.gov/999",
+        property_id="CA-999", agency_email="claims@sco.ca.gov", required_doc_keys=["drivers_license"],
+    )
+    assert claim
+
+    approval, alarm = gmail.prepare_claim_submission_draft(
+        claim=claim, profile=profile, vault=vault, sync_to_gmail_drafts=False, create_calendar_alarm=False
+    )
+    assert approval.status == "PENDING_HUMAN_APPROVAL"
+    assert len(approval.attachment_names) == 2  # PDF affidavit + drivers_license
+    assert alarm.status == "ARMED"
+
+    # MUST block sending when human_confirmed=False
+    with pytest.raises(PermissionError):
+        gmail.send_approved_email(approval.approval_id, human_confirmed=False)
+
+    # Response classification & prepared automated reply (also locked behind approval)
+    cls = classify_agency_response("Re: CA-999", "Please provide proof of previous address / utility bill.")
+    assert cls == "ADDRESS_VERIFICATION_REQUIRED"
+
+    inc = IncomingAgencyResponse(
+        gmail_message_id="msg-1",
+        gmail_thread_id="thr-1",
+        sender="claims@sco.ca.gov",
+        subject="Re: Claim CA-999",
+        snippet="Please provide proof of previous address.",
+        received_at="2026-12-30",
+        classification=cls,
+        matched_property_id="CA-999",
+    )
+    reply_apr = gmail.prepare_automated_reply_draft(
+        incoming=inc, claim=claim, profile=profile, vault=vault, sync_to_gmail_drafts=False
+    )
+    assert reply_apr.email_kind == "PREPARED_AUTO_REPLY"
+    assert reply_apr.status == "PENDING_HUMAN_APPROVAL"
+    assert "500 Market St" in reply_apr.body_text
+    with pytest.raises(PermissionError):
+        gmail.send_approved_email(reply_apr.approval_id, human_confirmed=False)
+
+
+# ---------------------------------------------------------------------------
+# 7. CSV Importer Strict Name Filter & Zero Dollar Filtering
+# ---------------------------------------------------------------------------
+def test_csv_importer_enforces_exact_name_and_keeps_tiny_amounts() -> None:
+    q = validate_name_input("John", "Smith")
+    csv_data = (
+        "owner_name,amount,evidence_url,holder_name,property_id\n"
+        "John Smith,$0.01,https://claimit.ca.gov/1,Bank A,P1\n"
+        "John Q. Smith,$500.00,https://claimit.ca.gov/2,Bank B,P2\n"
+        "Johnny Smith,$9999.00,https://claimit.ca.gov/3,Bank C,P3\n"
+        "John A B Smith,$250.00,https://claimit.ca.gov/4,Bank D,P4\n"
+    )
+    accepted, rejected, _ = import_records_from_csv_text(q, csv_data, default_source_id="STATE-CA")
+    assert len(accepted) == 2
+    assert rejected == 2
+    amounts = sorted(r.valuation.exact_amount for r in accepted)
+    assert amounts == [Decimal("0.01"), Decimal("500.00")]
