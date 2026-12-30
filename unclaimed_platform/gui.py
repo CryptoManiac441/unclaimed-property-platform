@@ -12,6 +12,9 @@ from __future__ import annotations
 import asyncio
 import atexit
 from datetime import datetime, timezone
+import importlib.util
+import subprocess
+import sys
 import threading
 import tkinter as tk
 from decimal import Decimal
@@ -279,20 +282,20 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
 
         tk.Button(
             top_controls,
-            text="API Keys (Opt)",
-            command=self._open_api_keys_dialog,
-            bg="#334155",
+            text="In-App Verify Queue",
+            command=self._launch_in_app_verification_queue,
+            bg="#7C3AED",
             fg="white",
             font=("Helvetica", 9, "bold"),
             relief=tk.FLAT,
-            padx=8,
+            padx=10,
             pady=5,
             cursor="hand2",
         ).grid(row=0, column=7, padx=(0, 6))
 
         tk.Button(
             top_controls,
-            text="Import Official Record",
+            text="Import Record",
             command=self._open_import_dialog,
             bg="#0F766E",
             fg="white",
@@ -301,7 +304,33 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
             padx=8,
             pady=5,
             cursor="hand2",
-        ).grid(row=0, column=8)
+        ).grid(row=0, column=8, padx=(0, 6))
+
+        tk.Button(
+            top_controls,
+            text="API Keys",
+            command=self._open_api_keys_dialog,
+            bg="#334155",
+            fg="white",
+            font=("Helvetica", 9),
+            relief=tk.FLAT,
+            padx=8,
+            pady=5,
+            cursor="hand2",
+        ).grid(row=0, column=9)
+
+        self.auto_open_queue_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            top_controls,
+            text="Auto-open In-App Human Verification Queue (No external browser popups) after live search",
+            variable=self.auto_open_queue_var,
+            bg=BG_PANEL,
+            fg="#CBD5E1",
+            selectcolor=BG_APP,
+            activebackground=BG_PANEL,
+            activeforeground=FG_LIGHT,
+            font=("Helvetica", 9),
+        ).grid(row=1, column=0, columnspan=10, sticky="w", pady=(6, 0))
 
         # Progress bar + status line
         prog_row = tk.Frame(self.tab_search, bg="#E2E8F0", padx=12, pady=6)
@@ -579,6 +608,81 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
         self._render_audit_table()
         self._render_progress_tab()
         self._auto_save_active_profile()
+
+        if self.auto_open_queue_var.get() and self.direct_portal_cards:
+            if importlib.util.find_spec("PyQt6.QtWebEngineWidgets") is not None:
+                self._launch_in_app_verification_queue(silent_if_missing_qt=True)
+
+    def _launch_in_app_verification_queue(self, silent_if_missing_qt: bool = False) -> None:
+        """
+        Launch the embedded PyQt6-WebEngine In-App Verification Queue window
+        (zero external Chrome/Firefox popups; user verifies each portal in real
+        time and completed portals disappear so the next floats to the top).
+        """
+        try:
+            query = validate_name_input(self.first_name_var.get(), self.last_name_var.get())
+        except ValueError as exc:
+            if not silent_if_missing_qt:
+                messagebox.showerror("Enter Valid First & Last Name First", str(exc))
+            return
+
+        if importlib.util.find_spec("PyQt6.QtWebEngineWidgets") is None:
+            if not silent_if_missing_qt:
+                messagebox.showinfo(
+                    "Install Embedded In-App WebView (One Time)",
+                    "The embedded In-App Verification Queue requires PyQt6 and PyQt6-WebEngine "
+                    "(so portals render inside the app with zero external browser popups).\n\n"
+                    "Run this one-time command in your terminal, then click 'In-App Verify Queue' again:\n\n"
+                    "  .venv/bin/pip install PyQt6 PyQt6-WebEngine",
+                )
+            return
+
+        selected = self._get_selected_sources()
+        if not selected:
+            messagebox.showwarning("No Sources Selected", "Select at least one US state or query path first.")
+            return
+
+        # Ensure user's named local profile exists so claims logged in the queue sync back automatically
+        target_profile = self.active_profile_name or query.display_name
+        self.active_profile_name = target_profile
+        self.profile_manager.save_profile(
+            profile_name=target_profile,
+            session=self.session,
+            gmail=self.gmail,
+            last_daily_check_iso=self.last_daily_check_iso,
+            daily_check_enabled=self.daily_check_enabled.get(),
+        )
+        self.profile_combo["values"] = self.profile_manager.list_profiles()
+        self.profile_combo.set(target_profile)
+
+        src_arg = ",".join(s.source_id for s in selected)
+        cmd = [
+            sys.executable,
+            "-m",
+            "unclaimed_platform.portal_queue",
+            "--first",
+            query.first_name,
+            "--last",
+            query.last_name,
+            "--profile",
+            target_profile,
+            "--sources",
+            src_arg,
+        ]
+        proc = subprocess.Popen(cmd)
+
+        def _watch_queue_process() -> None:
+            proc.wait()
+            self.after(0, lambda p=target_profile: self._reload_profile_after_queue(p))
+
+        threading.Thread(target=_watch_queue_process, daemon=True).start()
+
+    def _reload_profile_after_queue(self, profile_name: str) -> None:
+        try:
+            self.profile_combo.set(profile_name)
+            self._load_selected_profile()
+        except Exception:
+            pass
 
     def _render_results(self) -> None:
         for child in self.results_inner.winfo_children():

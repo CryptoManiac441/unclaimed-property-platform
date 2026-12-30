@@ -420,3 +420,29 @@ def test_named_local_profile_persistence_progress_bars_and_daily_check(tmp_path)
     assert mgr.delete_profile("Chad Bruce") is True
     assert mgr.list_profiles() == []
 
+
+# ---------------------------------------------------------------------------
+# 9. In-App Verification Queue Deduplication & Leading-Decimal Currency Parse
+# ---------------------------------------------------------------------------
+def test_verification_queue_deduplication_and_leading_decimal() -> None:
+    from unclaimed_platform.portal_queue import NON_MISSINGMONEY_STATES, build_verification_queue
+    from unclaimed_platform.registry import ALL_SOURCES
+
+    # Leading-decimal parsing (.50 / $.50)
+    half_dollar = parse_and_valuate_amount("$.50")
+    assert half_dollar.exact_amount == Decimal("0.50")
+    assert half_dollar.format_display_line() == "$0.50"
+
+    # Smart verification queue puts MissingMoney #1 and only direct non-participating states after it
+    queue = build_verification_queue(list(ALL_SOURCES), use_missingmoney_shortcut=True)
+    assert queue[0].source_id == "MISSINGMONEY-HUB"
+    assert "missingmoney.com" in queue[0].url
+    state_ids = [item.source_id for item in queue if item.source_id.startswith("STATE-")]
+    assert set(state_ids) == {f"STATE-{code}" for code in NON_MISSINGMONEY_STATES}
+    # Includes official federal portals like FDIC, US Courts, DOL, VA
+    ids = {item.source_id for item in queue}
+    assert "PATH-06" in ids  # FDIC
+    assert "PATH-07" in ids  # U.S. Bankruptcy Courts
+    assert "PATH-04" in ids  # DOL WOW
+
+

@@ -103,7 +103,7 @@ def _clean_decimal_str(raw: str) -> Optional[Decimal]:
     if cleaned.startswith("(") and cleaned.endswith(")"):
         negative = True
         cleaned = cleaned[1:-1].strip()
-    if not re.fullmatch(r"-?\d+(?:\.\d+)?", cleaned):
+    if not re.fullmatch(r"-?(?:\d+(?:\.\d*)?|\.\d+)", cleaned):
         return None
     try:
         val = Decimal(cleaned)
