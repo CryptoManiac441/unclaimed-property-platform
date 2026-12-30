@@ -139,7 +139,7 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
         tk.Label(
             header,
             text="  |  Zero Open Ports • Zero SQL/Firebase • Daily Sync",
-            font=("Helvetica", 8.5),
+            font=("Helvetica", 9),
             fg="#38BDF8",
             bg=BG_APP,
         ).pack(side=tk.LEFT, padx=(4, 0))
@@ -150,7 +150,7 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
             command=self._handle_secure_wipe,
             bg=ACCENT_RED,
             fg="white",
-            font=("Helvetica", 8.5, "bold"),
+            font=("Helvetica", 9, "bold"),
             relief=tk.FLAT,
             padx=10,
             pady=4,
@@ -172,7 +172,7 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
             command=self._load_selected_profile,
             bg=ACCENT_BLUE,
             fg="white",
-            font=("Helvetica", 8.5, "bold"),
+            font=("Helvetica", 9, "bold"),
             relief=tk.FLAT,
             padx=9,
             pady=3,
@@ -185,7 +185,7 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
             command=self._save_named_profile,
             bg=ACCENT_EMERALD,
             fg="white",
-            font=("Helvetica", 8.5, "bold"),
+            font=("Helvetica", 9, "bold"),
             relief=tk.FLAT,
             padx=9,
             pady=3,
@@ -198,7 +198,7 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
             command=self._delete_selected_profile,
             bg="#64748B",
             fg="white",
-            font=("Helvetica", 8.5),
+            font=("Helvetica", 9),
             relief=tk.FLAT,
             padx=8,
             pady=3,
@@ -210,7 +210,7 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
             text="No profile loaded (Enter name & click 'Save Under Name' to persist locally)",
             fg="#CBD5E1",
             bg="#1E293B",
-            font=("Helvetica", 8.5),
+            font=("Helvetica", 9),
         )
         self.profile_status_lbl.pack(side=tk.RIGHT)
 
@@ -439,7 +439,7 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
             command=self._render_results,
             bg=BG_CARD,
             fg=FG_SUB,
-            font=("Helvetica", 8.5),
+            font=("Helvetica", 9),
         ).pack(side=tk.LEFT, padx=(0, 10))
 
         self.totals_label = tk.Label(
@@ -766,7 +766,7 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
             text=meta_text,
             bg=BG_SUBTLE,
             fg=FG_SUB,
-            font=("Helvetica", 8.5),
+            font=("Helvetica", 9),
             anchor="w",
             justify="left",
             padx=8,
@@ -1566,7 +1566,7 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
             ("docs", "Required Docs (semicolon-sep keys, e.g. drivers_license;ssn_card)", "drivers_license"),
         ]
         for r, (k, lbl, default) in enumerate(spec):
-            tk.Label(form, text=lbl + ":", font=("Helvetica", 8.5)).grid(row=r, column=0, sticky="e", padx=6, pady=3)
+            tk.Label(form, text=lbl + ":", font=("Helvetica", 9)).grid(row=r, column=0, sticky="e", padx=6, pady=3)
             v = tk.StringVar(value=default)
             vars_map[k] = v
             tk.Entry(form, textvariable=v, width=42).grid(row=r, column=1, sticky="w", pady=3)
@@ -1699,7 +1699,7 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
             text="Last Daily Gmail Check: Never (Connect Gmail in Tab 5 to enable daily sync)",
             bg=BG_CARD,
             fg=FG_SUB,
-            font=("Helvetica", 8.5),
+            font=("Helvetica", 9),
         )
         self.daily_check_status_lbl.pack(side=tk.RIGHT)
 
@@ -1736,7 +1736,7 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
                 text="No tracked claims yet. Run a Live Search or Import Verified Official Records in Tab 1 — each claim will appear here with its own 0%–100% progress bar and daily Gmail update log.",
                 bg=BG_CARD,
                 fg=FG_SUB,
-                font=("Helvetica", 9.5),
+                font=("Helvetica", 10),
                 anchor="w",
                 wraplength=920,
             ).pack(fill=tk.X)
@@ -1773,7 +1773,7 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
                 f"Last Gmail Check: {claim.last_checked_iso or 'Pending'}  |  "
                 f"Pre-Filled Prior Address: {matched_prev.formatted_one_line() if matched_prev else 'None set'}"
             )
-            tk.Label(card, text=info_txt, bg=BG_SUBTLE, fg=FG_SUB, font=("Helvetica", 8.5), anchor="w", padx=6, pady=4).pack(fill=tk.X, pady=(2, 6))
+            tk.Label(card, text=info_txt, bg=BG_SUBTLE, fg=FG_SUB, font=("Helvetica", 9), anchor="w", padx=6, pady=4).pack(fill=tk.X, pady=(2, 6))
 
             if claim.progress_history:
                 hist_lines = [f"• [{ev.timestamp_iso}] {ev.stage}: {ev.summary}" for ev in claim.progress_history[-4:]]
@@ -1787,7 +1787,7 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
                 command=lambda c=claim: self._advance_claim_stage(c, ClaimProgressStage.SUBMITTED, "Marked submitted via official portal."),
                 bg=ACCENT_BLUE,
                 fg="white",
-                font=("Helvetica", 8.5, "bold"),
+                font=("Helvetica", 9, "bold"),
                 relief=tk.FLAT,
                 padx=8,
                 pady=3,
@@ -1798,7 +1798,7 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
                 command=lambda c=claim: self._advance_claim_stage(c, ClaimProgressStage.APPROVED_PAYMENT, "Agency approved claim / payment issued."),
                 bg="#0F766E",
                 fg="white",
-                font=("Helvetica", 8.5, "bold"),
+                font=("Helvetica", 9, "bold"),
                 relief=tk.FLAT,
                 padx=8,
                 pady=3,
@@ -1809,7 +1809,7 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
                 command=lambda c=claim: self._advance_claim_stage(c, ClaimProgressStage.PAID_CLOSED, "Funds received and claim closed."),
                 bg=ACCENT_EMERALD,
                 fg="white",
-                font=("Helvetica", 8.5, "bold"),
+                font=("Helvetica", 9, "bold"),
                 relief=tk.FLAT,
                 padx=8,
                 pady=3,
@@ -1820,7 +1820,7 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
                 command=lambda c=claim: self._export_affidavit_pdf(c),
                 bg="#334155",
                 fg="white",
-                font=("Helvetica", 8.5),
+                font=("Helvetica", 9),
                 relief=tk.FLAT,
                 padx=8,
                 pady=3,
