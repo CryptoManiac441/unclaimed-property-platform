@@ -513,4 +513,29 @@ def test_form_prefill_js_and_state_filtered_capture() -> None:
     assert filt_state2 == 0
 
 
+# ---------------------------------------------------------------------------
+# 10. Guest Playwright Runner Dynamic State Routing (Zero Accounts / Broad Search)
+# ---------------------------------------------------------------------------
+def test_guest_playwright_dynamic_state_routing() -> None:
+    from unclaimed_platform.playwright_runner import HOLDOUT_STATE_PORTALS, build_guest_target_queue
+    from unclaimed_platform.registry import STATE_BY_CODE, US_STATE_SOURCES
+
+    # 1. Choosing ONLY holdout states (TX, CA) queues ONLY TX & CA (no MissingMoney)
+    tx_ca = build_guest_target_queue([STATE_BY_CODE["TX"], STATE_BY_CODE["CA"]], include_federal_portals=False)
+    assert [t.target_id for t in tx_ca] == ["STATE-CA", "STATE-TX"]
+
+    # 2. Choosing ONLY participating states (FL, OH) queues ONLY 1 MissingMoney pass
+    fl_oh = build_guest_target_queue([STATE_BY_CODE["FL"], STATE_BY_CODE["OH"]], include_federal_portals=False)
+    assert len(fl_oh) == 1
+    assert fl_oh[0].target_id == "MISSINGMONEY-HUB"
+    assert set(fl_oh[0].covered_states) == {"FL", "OH"}
+
+    # 3. Choosing ALL states routes 1 MissingMoney pass + exactly the holdout portals
+    all_st = build_guest_target_queue(list(US_STATE_SOURCES), include_federal_portals=False)
+    assert all_st[0].target_id == "MISSINGMONEY-HUB"
+    holdout_ids = {t.target_id for t in all_st[1:]}
+    assert holdout_ids == {f"STATE-{c}" for c in HOLDOUT_STATE_PORTALS}
+
+
+
 

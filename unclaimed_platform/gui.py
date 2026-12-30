@@ -47,6 +47,7 @@ from .models import (
     sort_claim_records,
 )
 from .money import format_usd
+from .playwright_runner import GuestPlaywrightRunner, GuestQueueStatus, build_guest_target_queue
 from .profiles import LocalProfileManager
 from .registry import ALL_SOURCES, NON_STATE_45_PATHS, PATH_CATEGORIES, SOURCE_BY_ID, US_STATE_SOURCES
 from .search_engine import (
@@ -101,6 +102,7 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
         self.current_sort = tk.StringVar(value=SortOrder.AMOUNT_DESC.value)
         self._pkce_verifier = ""
         self._search_running = False
+        self._active_pw_runner: Optional[GuestPlaywrightRunner] = None
 
         # Ensure sensitive RAM is wiped cleanly on exit
         atexit.register(self._wipe_on_exit)
@@ -319,32 +321,73 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
             cursor="hand2",
         ).grid(row=0, column=9)
 
-        self.auto_open_queue_var = tk.BooleanVar(value=True)
+        self.run_playwright_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
             top_controls,
-            text="Auto-open In-App Human Verification Queue (No external browser popups) after live search",
-            variable=self.auto_open_queue_var,
+            text="Guest Playwright Runner (Plug-and-Play no-CAPTCHA sites + Human CAPTCHA Queue | Zero Accounts | Blank City)",
+            variable=self.run_playwright_var,
             bg=BG_PANEL,
-            fg="#CBD5E1",
+            fg="#38BDF8",
             selectcolor=BG_APP,
             activebackground=BG_PANEL,
             activeforeground=FG_LIGHT,
-            font=("Helvetica", 9),
+            font=("Helvetica", 9, "bold"),
         ).grid(row=1, column=0, columnspan=10, sticky="w", pady=(6, 0))
 
         # Progress bar + status line
         prog_row = tk.Frame(self.tab_search, bg="#E2E8F0", padx=12, pady=6)
         prog_row.pack(fill=tk.X)
-        self.progress_bar = ttk.Progressbar(prog_row, mode="determinate", length=260)
+        self.progress_bar = ttk.Progressbar(prog_row, mode="determinate", length=240)
         self.progress_bar.pack(side=tk.LEFT, padx=(0, 10))
         self.status_label = tk.Label(
             prog_row,
-            text="Enter strictly First Name + Last Name, choose States & 45 Query Paths, then click Run Multi-Worker Search.",
+            text="Guest Mode (No accounts created): Enter First + Last Name, select States, and click Run Live Search.",
             bg="#E2E8F0",
             fg=FG_DARK,
             font=("Helvetica", 9),
         )
         self.status_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        # Live Human CAPTCHA Queue Bar (shows ONLY portals demanding human CAPTCHA verification)
+        self.captcha_bar = tk.Frame(self.tab_search, bg="#FEF3C7", padx=12, pady=5, bd=1, relief=tk.SOLID)
+        self.captcha_bar_lbl = tk.Label(
+            self.captcha_bar,
+            text="CAPTCHA Queue: Empty (Only portals demanding human verification appear here)",
+            bg="#FEF3C7",
+            fg="#92400E",
+            font=("Helvetica", 9, "bold"),
+            anchor="w",
+        )
+        self.captcha_bar_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        self.skip_captcha_btn = tk.Button(
+            self.captcha_bar,
+            text="Skip Active CAPTCHA",
+            command=self._skip_active_captcha,
+            bg=ACCENT_AMBER,
+            fg="white",
+            font=("Helvetica", 9, "bold"),
+            relief=tk.FLAT,
+            padx=8,
+            pady=2,
+            cursor="hand2",
+        )
+        self.skip_captcha_btn.pack(side=tk.RIGHT, padx=(6, 0))
+
+        self.stop_pw_btn = tk.Button(
+            self.captcha_bar,
+            text="Stop Runner",
+            command=self._stop_playwright_runner,
+            bg=ACCENT_RED,
+            fg="white",
+            font=("Helvetica", 9, "bold"),
+            relief=tk.FLAT,
+            padx=8,
+            pady=2,
+            cursor="hand2",
+        )
+        self.stop_pw_btn.pack(side=tk.RIGHT)
+        self.captcha_bar.pack(fill=tk.X, padx=8, pady=(4, 0))
 
         # Split pane: Left = State & 45-Path Selector | Right = Sortable Results Cards
         paned = ttk.PanedWindow(self.tab_search, orient=tk.HORIZONTAL)
@@ -609,9 +652,114 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
         self._render_progress_tab()
         self._auto_save_active_profile()
 
-        if self.auto_open_queue_var.get() and self.direct_portal_cards:
-            if importlib.util.find_spec("PyQt6.QtWebEngineWidgets") is not None:
-                self._launch_in_app_verification_queue(silent_if_missing_qt=True)
+        if self.run_playwright_var.get():
+            self._start_guest_playwright_runner(summary.query, self.last_selected_sources)
+
+    def _start_guest_playwright_runner(
+        self,
+        query: ValidatedNameQuery,
+        selected_sources: list[SourceDefinition],
+    ) -> None:
+        """
+        Launch GuestPlaywrightRunner in a fresh ephemeral browser context (zero
+        accounts created). Portals without CAPTCHA run plug-and-play and close;
+        ONLY portals demanding human CAPTCHA enter the live CAPTCHA queue.
+        """
+        if importlib.util.find_spec("playwright") is None:
+            self.captcha_bar_lbl.config(
+                text="Playwright not installed in .venv — run: .venv/bin/pip install playwright && .venv/bin/playwright install chromium"
+            )
+            return
+
+        targets = build_guest_target_queue(selected_sources, include_federal_portals=True)
+        if not targets:
+            self.captcha_bar_lbl.config(text="CAPTCHA Queue: No web portals selected.")
+            return
+
+        selected_state_codes = [s.state_code for s in selected_sources if s.scope == "STATE" and s.state_code]
+        allowed_states: Optional[set[str]] = (
+            None
+            if (len(selected_state_codes) == len(US_STATE_SOURCES) or not selected_state_codes)
+            else set(selected_state_codes)
+        )
+
+        runner = GuestPlaywrightRunner()
+        self._active_pw_runner = runner
+        self.captcha_bar.config(bg="#FEF3C7")
+        self.captcha_bar_lbl.config(
+            bg="#FEF3C7",
+            fg="#92400E",
+            text=f"Guest Playwright Runner started ({len(targets)} routed portal(s) — Zero Accounts | City Blank | Plug-and-Play + CAPTCHA Queue)...",
+        )
+
+        def _pw_thread() -> None:
+            def _on_status(st: GuestQueueStatus) -> None:
+                self.after(0, lambda s=st: self._update_captcha_bar(s))
+
+            try:
+                pw_records = asyncio.run(
+                    runner.run(
+                        query=query,
+                        targets=targets,
+                        allowed_state_codes=allowed_states,
+                        on_status=_on_status,
+                    )
+                )
+                self.after(0, lambda recs=pw_records: self._on_playwright_complete(recs))
+            except Exception as exc:
+                self.after(
+                    0,
+                    lambda msg=f"Guest Playwright Runner error: {exc}": self.captcha_bar_lbl.config(
+                        bg="#FEE2E2", fg=ACCENT_RED, text=msg
+                    ),
+                )
+
+        threading.Thread(target=_pw_thread, daemon=True).start()
+
+    def _update_captcha_bar(self, status: GuestQueueStatus) -> None:
+        if status.phase == "CAPTCHA_QUEUE" and status.queued_captcha_names:
+            self.captcha_bar.config(bg="#FEE2E2")
+            self.captcha_bar_lbl.config(
+                bg="#FEE2E2",
+                fg="#991B1B",
+                text=(
+                    f"HUMAN CAPTCHA QUEUE ({len(status.queued_captcha_names)} waiting): "
+                    f"{status.message}  |  Queued: {', '.join(status.queued_captcha_names[:4])}"
+                ),
+            )
+            self.bell()
+        elif status.phase == "COMPLETE":
+            self.captcha_bar.config(bg="#ECFDF5")
+            self.captcha_bar_lbl.config(bg="#ECFDF5", fg=ACCENT_EMERALD, text=status.message)
+        else:
+            self.captcha_bar.config(bg="#FEF3C7")
+            self.captcha_bar_lbl.config(bg="#FEF3C7", fg="#92400E", text=status.message)
+
+    def _on_playwright_complete(self, pw_records: list[ClaimRecord]) -> None:
+        self._active_pw_runner = None
+        existing_keys = {(c.source_id, c.property_id, c.owner_name_normalized) for c in self.session.claims}
+        added = 0
+        for rec in pw_records:
+            k = (rec.source_id, rec.property_id, rec.owner_name_normalized)
+            if k not in existing_keys:
+                self.session.claims.append(rec)
+                existing_keys.add(k)
+                added += 1
+        self._render_results()
+        self._render_progress_tab()
+        self._auto_save_active_profile()
+        self.status_label.config(
+            text=f"Live APIs + Guest Playwright complete — {len(self.session.claims)} verified exact-name match(es) ({added} captured via Playwright guest tabs)."
+        )
+
+    def _skip_active_captcha(self) -> None:
+        if self._active_pw_runner:
+            self._active_pw_runner.skip_current_captcha()
+
+    def _stop_playwright_runner(self) -> None:
+        if self._active_pw_runner:
+            self._active_pw_runner.cancel()
+            self.captcha_bar_lbl.config(text="Guest Playwright Runner stopped by user; ephemeral guest context closed.")
 
     def _launch_in_app_verification_queue(self, silent_if_missing_qt: bool = False) -> None:
         """
