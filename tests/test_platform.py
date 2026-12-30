@@ -331,3 +331,92 @@ def test_csv_importer_enforces_exact_name_and_keeps_tiny_amounts() -> None:
     assert rejected == 2
     amounts = sorted(r.valuation.exact_amount for r in accepted)
     assert amounts == [Decimal("0.01"), Decimal("500.00")]
+
+
+# ---------------------------------------------------------------------------
+# 8. Named Local Profile Save/Load/Delete, Per-Claim Progress Bars & 24h Sync
+# ---------------------------------------------------------------------------
+def test_named_local_profile_persistence_progress_bars_and_daily_check(tmp_path) -> None:
+    from datetime import datetime, timedelta, timezone
+    from unclaimed_platform.gmail_sync import is_daily_check_due
+    from unclaimed_platform.models import ClaimProgressStage
+    from unclaimed_platform.profiles import LocalProfileManager
+
+    # Verify 24h daily check schedule logic
+    assert is_daily_check_due("") is True
+    recent = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    assert is_daily_check_due(recent, interval_hours=24) is False
+    overdue = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+    assert is_daily_check_due(overdue, interval_hours=24) is True
+
+    # Build a full session with a claim requiring proof_of_address
+    session = EphemeralSessionStore()
+    gmail = GmailClaimSyncService()
+    session.profile = ClaimantProfile(
+        first_name="Chad",
+        last_name="Bruce",
+        email="chad@example.com",
+        phone="555-0199",
+        current_street="100 Pine St",
+        current_city="Austin",
+        current_state="TX",
+        current_zip="78701",
+        previous_addresses=[
+            PreviousAddress("422 Oak Ave", "Dallas", "TX", "75201", "2018-2022"),
+        ],
+    )
+    session.vault.upload_bytes("drivers_license", "dl.png", b"DL_TEST", "image/png")
+    session.vault.upload_bytes("proof_of_address", "utility.pdf", b"UTIL_TEST", "application/pdf")
+
+    q = validate_name_input("Chad", "Bruce")
+    claim, _ = import_verified_record(
+        q,
+        "STATE-TX",
+        "Chad Bruce",
+        "TX Utility Capital Credit",
+        "$245.50",
+        "https://www.claimittexas.gov/claim/TX-77",
+        reported_address="422 Oak Ave",
+        reported_city="Dallas",
+        reported_state="TX",
+        reported_zip="75201",
+        property_id="TX-77",
+        required_doc_keys=["drivers_license", "proof_of_address"],
+        agency_email="up.claim.status@cpa.texas.gov",
+    )
+    assert claim
+    assert claim.progress_percent == 15
+
+    # Staging draft advances progress bar to 50% and embeds pre-filled prior address in PDF
+    pdf_bytes, _ = generate_claim_affidavit_pdf_bytes(claim, session.profile, session.vault)
+    assert pdf_bytes.startswith(b"%PDF-1.")
+    approval, alarm = gmail.prepare_claim_submission_draft(
+        claim=claim, profile=session.profile, vault=session.vault,
+        sync_to_gmail_drafts=False, create_calendar_alarm=False,
+    )
+    assert claim.progress_stage == ClaimProgressStage.DRAFT_STAGED
+    assert claim.progress_percent == 50
+    assert "422 Oak Ave" in approval.body_text
+    session.claims.append(claim)
+
+    # Save named local profile under "Chad Bruce" (zero SQL / zero Firebase)
+    mgr = LocalProfileManager(root_dir=tmp_path)
+    saved_file = mgr.save_profile("Chad Bruce", session, gmail, last_daily_check_iso=overdue, daily_check_enabled=True)
+    assert saved_file.is_file()
+    assert "Chad Bruce" in mgr.list_profiles()
+
+    # Load into brand-new session & verify progress bar, prior address, vault docs, & approvals restored
+    session2 = EphemeralSessionStore()
+    gmail2 = GmailClaimSyncService()
+    meta = mgr.load_profile("Chad Bruce", session2, gmail2)
+    assert meta["claims_loaded"] == 1
+    assert meta["documents_loaded"] == 2
+    assert session2.claims[0].progress_percent == 50
+    assert session2.profile.previous_addresses[0].street == "422 Oak Ave"
+    assert len(gmail2.pending_approvals) == 1
+    assert len(gmail2.alarms) == 1
+
+    # Securely delete saved profile
+    assert mgr.delete_profile("Chad Bruce") is True
+    assert mgr.list_profiles() == []
+

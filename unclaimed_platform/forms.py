@@ -225,13 +225,62 @@ def generate_claim_affidavit_pdf_bytes(
     )
     story.append(t3)
 
-    # 4. Sworn Affidavit Declaration
-    story.append(Paragraph("4. Sworn Declaration &amp; Indemnification Affidavit", section_style))
+    # 4. Dedicated Prior Residency & Proof of Previous Address Pre-Fill (when required)
+    requires_prev_addr = "proof_of_address" in claim.difficulty.required_doc_keys
+    claim_reported_addr = ", ".join(
+        p for p in [claim.reported_address, claim.reported_city, claim.reported_state, claim.reported_zip] if p
+    )
+    specific_prev_address = (
+        matched_prev_addr.formatted_one_line()
+        if matched_prev_addr
+        else (claim_reported_addr or "(Enter prior address in Setup Wizard)")
+    )
+
+    if requires_prev_addr:
+        story.append(Paragraph("4. Proof of Previous Address &amp; Prior Residency Attestation (Pre-Filled)", section_style))
+        prev_addr_rows = [
+            ["Specific Previous Address\n(Pre-Filled for This Claim)", _esc(specific_prev_address)],
+            ["Match Verification Basis", _esc(match_reason if matched_prev_addr else "Reported address on official claim record")],
+            ["Address Reported by Holder", _esc(claim_reported_addr or "(Not published on listing)")],
+            ["Proof Document Attached", _esc(attached_map["proof_of_address"].filename if "proof_of_address" in attached_map else "Pending upload in Document Vault")],
+        ]
+        t_prev = Table(prev_addr_rows, colWidths=[2.05 * inch, 4.95 * inch])
+        t_prev.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#FEF3C7")),
+                    ("BACKGROUND", (1, 0), (1, 0), colors.HexColor("#FFFBEB")),
+                    ("FONTNAME", (0, 0), (0, -1), "Helvetica-Bold"),
+                    ("FONTNAME", (1, 0), (1, 0), "Helvetica-Bold"),
+                    ("FONTNAME", (1, 1), (1, -1), "Helvetica"),
+                    ("FONTSIZE", (0, 0), (-1, -1), 8.8),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#F59E0B")),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                    ("TOPPADDING", (0, 0), (-1, -1), 4),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ]
+            )
+        )
+        story.append(t_prev)
+        story.append(Spacer(1, 0.08 * inch))
+
+    # 5. Sworn Affidavit Declaration
+    decl_num = "5" if requires_prev_addr else "4"
+    story.append(Paragraph(f"{decl_num}. Sworn Declaration &amp; Indemnification Affidavit", section_style))
+    prev_addr_clause = (
+        f" I specifically swear and affirm that I previously resided at or maintained an account registered to "
+        f"<b>{_esc(specific_prev_address)}</b> in connection with this claim, and that any attached proof-of-address "
+        f"documentation accurately verifies my prior connection to that specific address."
+        if requires_prev_addr
+        else ""
+    )
     affidavit_text = (
         f"I, <b>{_esc(profile.full_legal_name or claim.owner_name_normalized)}</b>, declare under penalty of perjury "
         f"under the laws of the United States and the jurisdiction of <b>{_esc(claim.jurisdiction)}</b> that I am the "
         f"rightful and lawful owner (or legally authorized claimant) of the unclaimed property described above "
-        f"(Reference/Property ID: <b>{_esc(claim.property_id)}</b>, Holder: <b>{_esc(claim.holder_name)}</b>). "
+        f"(Reference/Property ID: <b>{_esc(claim.property_id)}</b>, Holder: <b>{_esc(claim.holder_name)}</b>).{prev_addr_clause} "
         f"I verify that all personal information, prior address history, and supporting identification documents "
         f"submitted with this claim are true, accurate, and complete to the best of my knowledge. I agree to indemnify "
         f"and hold harmless the custodial agency against any valid competing claim to the same property."
@@ -258,9 +307,10 @@ def generate_claim_affidavit_pdf_bytes(
     )
     story.append(sig_table)
 
-    # 5. Conditional Notary Block for Tier 4 / Tier 5 or Notarized Affidavit Claims
+    # 6. Conditional Notary Block for Tier 4 / Tier 5 or Notarized Affidavit Claims
+    notary_num = "6" if requires_prev_addr else "5"
     if claim.difficulty.tier >= 4 or "notarized_affidavit" in claim.difficulty.required_doc_keys:
-        story.append(Paragraph("5. Notary Public Acknowledgment (Required for This Claim Tier)", section_style))
+        story.append(Paragraph(f"{notary_num}. Notary Public Acknowledgment (Required for This Claim Tier)", section_style))
         notary_text = (
             "State of ____________________   County of ____________________<br/>"
             "Subscribed and sworn to before me on this _____ day of ______________, 20____, by "

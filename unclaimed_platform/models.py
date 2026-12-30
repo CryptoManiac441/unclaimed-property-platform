@@ -65,6 +65,38 @@ class SourceDefinition:
     api_key_env_hint: str = ""  # Optional user-supplied API key slot name
 
 
+class ClaimProgressStage(str, Enum):
+    """Structured milestone stages for per-claim progress tracking (0% -> 100%)."""
+
+    DISCOVERED = "DISCOVERED"                   # 15%
+    DOCS_READY = "DOCS_READY"                   # 30%
+    DRAFT_STAGED = "DRAFT_STAGED"               # 50%
+    SUBMITTED = "SUBMITTED"                     # 65%
+    RESPONSE_RECEIVED = "RESPONSE_RECEIVED"     # 80%
+    APPROVED_PAYMENT = "APPROVED_PAYMENT"       # 90%
+    PAID_CLOSED = "PAID_CLOSED"                 # 100%
+
+
+STAGE_PROGRESS_PERCENT: dict[ClaimProgressStage, tuple[int, str]] = {
+    ClaimProgressStage.DISCOVERED: (15, "15% — Discovered / Verified Match"),
+    ClaimProgressStage.DOCS_READY: (30, "30% — Wizard & Required Docs Ready"),
+    ClaimProgressStage.DRAFT_STAGED: (50, "50% — Claim Draft Staged (Awaiting Human Approval)"),
+    ClaimProgressStage.SUBMITTED: (65, "65% — Claim Submitted (Daily Email Monitoring Armed)"),
+    ClaimProgressStage.RESPONSE_RECEIVED: (80, "80% — Agency Response Received (Prepared Reply Ready)"),
+    ClaimProgressStage.APPROVED_PAYMENT: (90, "90% — Approved / Payment Issued by Agency"),
+    ClaimProgressStage.PAID_CLOSED: (100, "100% — Funds Received & Claim Closed"),
+}
+
+
+@dataclass
+class ProgressEvent:
+    """Timestamped milestone or agency email update entry for a claim."""
+
+    timestamp_iso: str
+    stage: str
+    summary: str
+
+
 @dataclass
 class ClaimRecord:
     """A single verified unclaimed property record matching exact First + Last Name."""
@@ -93,6 +125,29 @@ class ClaimRecord:
     character_wrap_detected: bool = False
     retrieved_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     notes: str = ""
+    progress_stage: ClaimProgressStage = ClaimProgressStage.DISCOVERED
+    progress_history: list[ProgressEvent] = field(default_factory=list)
+    gmail_thread_id: str = ""
+    last_checked_iso: str = ""
+
+    @property
+    def progress_percent(self) -> int:
+        return STAGE_PROGRESS_PERCENT.get(self.progress_stage, (15, ""))[0]
+
+    @property
+    def progress_label(self) -> str:
+        return STAGE_PROGRESS_PERCENT.get(self.progress_stage, (15, self.progress_stage.value))[1]
+
+    def advance_progress(self, new_stage: ClaimProgressStage, summary: str) -> None:
+        """Record a timestamped progress transition on this claim."""
+        self.progress_stage = new_stage
+        self.progress_history.append(
+            ProgressEvent(
+                timestamp_iso=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                stage=new_stage.value,
+                summary=summary,
+            )
+        )
 
 
 @dataclass

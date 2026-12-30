@@ -642,6 +642,187 @@ async def _query_sec_fair_funds(
     return records, scanned, resp.status_code, f"Scanned {scanned} live SEC Fair Fund distribution links"
 
 
+async def _query_usaspending_recipients(
+    client: httpx.AsyncClient,
+    query: ValidatedNameQuery,
+) -> tuple[list[ClaimRecord], int, Optional[int], str]:
+    """
+    Live zero-API-key adapter for U.S. Treasury / USASpending.gov Federal Payment
+    Recipients API (Path #2). Enforces strict exact First + Last Name matching
+    (including optional middle name/initial and character wraps) and links directly
+    to each recipient's official USASpending.gov proof page.
+    """
+    api_url = "https://api.usaspending.gov/api/v2/recipient/"
+    payload = {"keyword": f"{query.first_name} {query.last_name}", "limit": 50}
+    resp = await client.post(
+        api_url,
+        json=payload,
+        headers={"Accept": "application/json", "Content-Type": "application/json", "User-Agent": USER_AGENT},
+    )
+    if resp.status_code != 200:
+        return [], 0, resp.status_code, f"USASpending API returned HTTP {resp.status_code}"
+
+    data = resp.json()
+    rows = data.get("results", []) if isinstance(data, dict) else []
+    records: list[ClaimRecord] = []
+
+    for idx, row in enumerate(rows, start=1):
+        if not isinstance(row, dict):
+            continue
+        raw_name = str(row.get("name") or "").strip()
+        m = match_owner_name(query, candidate_full_name=raw_name)
+        if not m.matched:
+            continue
+
+        rec_uid = str(row.get("id") or f"USA-{idx}")
+        raw_amount = row.get("amount")
+        # USASpending trailing-12-month summary returns 0.0 when awards are historical/unlisted
+        if raw_amount is not None and float(raw_amount) > 0:
+            valuation = parse_and_valuate_amount(raw_amount, category_key="tax_refund", currency="USD")
+        else:
+            valuation = parse_and_valuate_amount(
+                None,
+                category_key="tax_refund",
+                currency="USD",
+                state_disclosure_hint="Amount Unlisted (Trailing 12-mo $0.00; check full award history)",
+            )
+
+        evidence_url = (
+            f"https://www.usaspending.gov/recipient/{urllib.parse.quote(rec_uid)}/latest"
+            if row.get("id")
+            else "https://www.usaspending.gov/search"
+        )
+
+        records.append(
+            ClaimRecord(
+                record_id=f"USASPENDING:{rec_uid}",
+                source_id="PATH-02",
+                source_name="2. U.S. Treasury / USASpending.gov Federal Payment Recipients",
+                jurisdiction="United States — Federal (U.S. Treasury)",
+                listing_title=f"US — U.S. Treasury / USASpending — {m.normalized_candidate}",
+                valuation=valuation,
+                evidence_url=evidence_url,
+                owner_name_raw=raw_name,
+                owner_name_normalized=m.normalized_candidate,
+                matched_middle=m.matched_middle,
+                holder_name="U.S. Department of the Treasury / USASpending.gov",
+                property_type="Federal Award / Payment Recipient Record",
+                reported_address="",
+                reported_city="",
+                reported_state="US",
+                reported_zip="",
+                property_id=rec_uid,
+                difficulty=grade_claim_difficulty(
+                    ("drivers_license", "w9_tax_form", "account_ownership_proof")
+                ),
+                claim_channel="HYBRID",
+                agency_email="savbonds@fiscal.treasury.gov",
+                source_verified_live=True,
+                character_wrap_detected=m.unwrapped_character_wrap,
+                notes="Exact Name Match • Live USASpending.gov Federal Payment Recipients API (no API key required)",
+            )
+        )
+
+    return (
+        records,
+        len(rows),
+        resp.status_code,
+        f"Scanned {len(rows)} live USASpending.gov recipient record(s); {len(records)} exact First+Last match(es)",
+    )
+
+
+async def _query_hud_fha_refunds(
+    client: httpx.AsyncClient,
+    query: ValidatedNameQuery,
+) -> tuple[list[ClaimRecord], int, Optional[int], str]:
+    """
+    Live zero-API-key adapter for HUD FHA Mortgage Insurance Refunds (Path #5).
+    Submits a standard form search (no CAPTCHA) and gracefully reports status if
+    HUD's backend database is temporarily offline.
+    """
+    base_url = "https://entp.hud.gov/dsrs/refunds/"
+    post_url = "https://entp.hud.gov/dsrs/refunds/fharefund1.cfm"
+    await client.get(base_url, headers={"User-Agent": USER_AGENT})
+    resp = await client.post(
+        post_url,
+        data={
+            "f_name": query.last_name.upper(),
+            "case_num": "",
+            "city": "",
+            "state": "ALL",
+            "range_start": "1",
+            "range_max": "50",
+        },
+        headers={"User-Agent": USER_AGENT, "Referer": base_url},
+    )
+    if resp.status_code != 200:
+        return [], 0, resp.status_code, f"HUD Refunds returned HTTP {resp.status_code}"
+
+    if "error connecting to database" in resp.text.lower():
+        return (
+            [],
+            0,
+            resp.status_code,
+            "HUD Refunds live database temporarily unavailable (Error connecting to database). Email sf.premiums@hud.gov or retry later.",
+        )
+
+    rows = re.findall(r"<tr[^>]*>(.*?)</tr>", resp.text, flags=re.S | re.I)
+    records: list[ClaimRecord] = []
+    scanned = 0
+    for idx, row_html in enumerate(rows, start=1):
+        cells = [
+            re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", c)).strip()
+            for c in re.findall(r"<td[^>]*>(.*?)</td>", row_html, flags=re.S | re.I)
+        ]
+        if len(cells) < 2:
+            continue
+        candidate = cells[0]
+        scanned += 1
+        m = match_owner_name(query, candidate_full_name=candidate)
+        if not m.matched:
+            continue
+        case_id = cells[1] if len(cells) > 1 else f"HUD-{idx}"
+        city_val = cells[2] if len(cells) > 2 else ""
+        state_val = cells[3] if len(cells) > 3 else ""
+        valuation = parse_and_valuate_amount(
+            None,
+            category_key="escrow_real_estate",
+            currency="USD",
+            state_disclosure_hint="HUD FHA MIP Refund (Exact Amount Confirmed on Claim)",
+        )
+        records.append(
+            ClaimRecord(
+                record_id=f"HUD:{case_id}",
+                source_id="PATH-05",
+                source_name="5. HUD (FHA Mortgage Insurance Refunds)",
+                jurisdiction="Federal — U.S. HUD / FHA",
+                listing_title=f"HUD FHA Mortgage Insurance Refund — {m.normalized_candidate} (Case {case_id})",
+                valuation=valuation,
+                evidence_url=base_url,
+                owner_name_raw=candidate,
+                owner_name_normalized=m.normalized_candidate,
+                matched_middle=m.matched_middle,
+                holder_name="U.S. Department of Housing and Urban Development (FHA)",
+                property_type="FHA Mortgage Insurance Premium (MIP) Refund",
+                reported_address="",
+                reported_city=city_val,
+                reported_state=state_val,
+                reported_zip="",
+                property_id=case_id,
+                difficulty=grade_claim_difficulty(
+                    ("drivers_license", "proof_of_address", "account_ownership_proof")
+                ),
+                claim_channel="HYBRID",
+                agency_email="sf.premiums@hud.gov",
+                source_verified_live=True,
+                character_wrap_detected=m.unwrapped_character_wrap,
+                notes="Live match from HUD Distributive Shares & Refund Subsystem",
+            )
+        )
+    return records, scanned, resp.status_code, f"Scanned {scanned} live HUD FHA Refund row(s)"
+
+
+
 async def _query_custom_api_endpoint(
     client: httpx.AsyncClient,
     src: SourceDefinition,
@@ -885,7 +1066,65 @@ class MultiWorkerSearchEngine:
                     http_status=last_code,
                 )
 
-        # 3. Live adapters for specific non-state query paths
+        # 3. Live zero-API-key adapters for federal, local, international, and IP query paths
+        if src.source_id == "PATH-02":
+            try:
+                recs, scanned, code, det = await _query_usaspending_recipients(client, query)
+                status = QueryPathStatus.QUERIED_LIVE_OK if recs else QueryPathStatus.QUERIED_LIVE_NO_MATCH
+                return recs, PathExecutionReport(
+                    source_id=src.source_id,
+                    source_name=src.name,
+                    scope=src.scope,
+                    status=status,
+                    matches_found=len(recs),
+                    raw_records_scanned=scanned,
+                    elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                    official_url=src.search_url_template or src.official_url,
+                    detail=det,
+                    http_status=code,
+                )
+            except Exception as exc:
+                return [], PathExecutionReport(
+                    source_id=src.source_id,
+                    source_name=src.name,
+                    scope=src.scope,
+                    status=QueryPathStatus.ENDPOINT_UNREACHABLE,
+                    matches_found=0,
+                    raw_records_scanned=0,
+                    elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                    official_url=src.official_url,
+                    detail=f"USASpending API error: {type(exc).__name__}",
+                )
+
+        if src.source_id == "PATH-05":
+            try:
+                recs, scanned, code, det = await _query_hud_fha_refunds(client, query)
+                status = QueryPathStatus.QUERIED_LIVE_OK if recs else QueryPathStatus.QUERIED_LIVE_NO_MATCH
+                return recs, PathExecutionReport(
+                    source_id=src.source_id,
+                    source_name=src.name,
+                    scope=src.scope,
+                    status=status,
+                    matches_found=len(recs),
+                    raw_records_scanned=scanned,
+                    elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                    official_url=src.official_url,
+                    detail=det,
+                    http_status=code,
+                )
+            except Exception as exc:
+                return [], PathExecutionReport(
+                    source_id=src.source_id,
+                    source_name=src.name,
+                    scope=src.scope,
+                    status=QueryPathStatus.ENDPOINT_UNREACHABLE,
+                    matches_found=0,
+                    raw_records_scanned=0,
+                    elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                    official_url=src.official_url,
+                    detail=f"HUD Refunds query error: {type(exc).__name__}",
+                )
+
         if src.source_id == "PATH-10":
             us_local_datasets = [d for d in LIVE_SOCRATA_DATASETS if d.path_id == "PATH-10"]
             tasks = [
@@ -1047,3 +1286,72 @@ class MultiWorkerSearchEngine:
             detail=f"Official portal requires browser/CAPTCHA/ID verification ({src.disclosure_policy}). Open official link & import verified matches.",
             http_status=http_code,
         )
+
+
+def build_direct_portal_cards(
+    query: ValidatedNameQuery,
+    selected_sources: list[SourceDefinition],
+    reports: list[PathExecutionReport],
+) -> list[ClaimRecord]:
+    """
+    Build transparently labeled Direct Official Portal & Custodian action cards
+    for selected states / 45-path sources that require browser/CAPTCHA/SSN
+    verification or direct custodian inquiry (no public unauthenticated API).
+
+    NOTE: These cards are strictly marked `source_verified_live=False` and NEVER
+    counted in Verified Dollar Totals — they provide instant 1-click access to
+    every selected official registry, difficulty grade, PDF affidavit generator,
+    and Gmail inquiry draft right inside Tab 1.
+    """
+    rep_by_id = {r.source_id: r for r in reports}
+    cards: list[ClaimRecord] = []
+    for src in selected_sources:
+        rep = rep_by_id.get(src.source_id)
+        if rep and rep.matches_found > 0:
+            # Already produced verified live matches above
+            continue
+        if rep and rep.status == QueryPathStatus.QUERIED_LIVE_NO_MATCH and src.access_mode == SourceAccessMode.LIVE_PUBLIC_API:
+            # Keep Path #2 (Treasury Hunt) & Path #5 (HUD) accessible if user also wants direct portal
+            if src.source_id not in ("PATH-02", "PATH-05"):
+                continue
+
+        status_label = (
+            "Direct Custodian Inquiry (No Public Database)"
+            if src.access_mode == SourceAccessMode.PRIVATE_CUSTODIAN_INQUIRY
+            else "Direct Official Portal (CAPTCHA / Auth Required)"
+        )
+        valuation = parse_and_valuate_amount(
+            None,
+            category_key=src.amount_category,
+            currency="USD",
+            state_disclosure_hint="Not Yet Verified on Portal",
+        )
+        cards.append(
+            ClaimRecord(
+                record_id=f"PORTAL:{src.source_id}",
+                source_id=src.source_id,
+                source_name=src.name,
+                jurisdiction=f"{src.state_code} — Official State Registry" if src.state_code else src.scope,
+                listing_title=f"{src.name} — {status_label}",
+                valuation=valuation,
+                evidence_url=src.search_url_template or src.official_url,
+                owner_name_raw=query.display_name,
+                owner_name_normalized=query.display_name,
+                matched_middle="",
+                holder_name=src.name,
+                property_type=src.description,
+                reported_address="",
+                reported_city="",
+                reported_state=src.state_code or "",
+                reported_zip="",
+                property_id=src.source_id,
+                difficulty=grade_claim_difficulty(src.default_required_docs),
+                claim_channel=src.claim_channel,
+                agency_email=src.agency_email,
+                source_verified_live=False,
+                character_wrap_detected=False,
+                notes=rep.detail if rep else src.disclosure_policy,
+            )
+        )
+    return cards
+

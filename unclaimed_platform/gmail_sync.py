@@ -33,8 +33,22 @@ from typing import Optional
 import httpx
 
 from .forms import generate_claim_affidavit_pdf_bytes
-from .models import ClaimRecord
+from .models import ClaimProgressStage, ClaimRecord
 from .vault import ClaimantProfile, EphemeralDocumentVault, UploadedDocument
+
+
+def is_daily_check_due(last_daily_check_iso: str, interval_hours: int = 24) -> bool:
+    """Return True if no daily Gmail check has run yet or >= interval_hours have elapsed."""
+    if not (last_daily_check_iso or "").strip():
+        return True
+    try:
+        last_dt = datetime.fromisoformat(last_daily_check_iso.strip())
+        if last_dt.tzinfo is None:
+            last_dt = last_dt.replace(tzinfo=timezone.utc)
+        elapsed = datetime.now(timezone.utc) - last_dt
+        return elapsed >= timedelta(hours=interval_hours)
+    except Exception:
+        return True
 
 
 GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
@@ -373,9 +387,23 @@ class GmailClaimSyncService:
             alarm.calendar_event_id = self._try_create_calendar_alarm(alarm, claim)
         self.alarms[alarm.alarm_id] = alarm
 
+        # Advance per-claim progress bar to 50% (Draft Staged)
+        if approval.gmail_thread_id:
+            claim.gmail_thread_id = approval.gmail_thread_id
+        if claim.progress_percent < 50:
+            claim.advance_progress(
+                ClaimProgressStage.DRAFT_STAGED,
+                f"Auto-filled PDF + {len(attachments)} attachment(s) staged for human approval ({approval.approval_id}).",
+            )
+
         return approval, alarm
 
-    def send_approved_email(self, approval_id: str, human_confirmed: bool) -> PendingEmailApproval:
+    def send_approved_email(
+        self,
+        approval_id: str,
+        human_confirmed: bool,
+        claim: Optional[ClaimRecord] = None,
+    ) -> PendingEmailApproval:
         """
         STRICT HUMAN-IN-THE-LOOP SEND GATE.
         Will NEVER transmit an email unless `human_confirmed=True` is explicitly
@@ -419,6 +447,14 @@ class GmailClaimSyncService:
         approval.gmail_thread_id = sent_data.get("threadId", approval.gmail_thread_id)
         approval.status = "SENT"
         approval.sent_at = datetime.now(timezone.utc)
+
+        if claim is not None:
+            claim.gmail_thread_id = approval.gmail_thread_id or claim.gmail_thread_id
+            if claim.progress_percent < 65:
+                claim.advance_progress(
+                    ClaimProgressStage.SUBMITTED,
+                    f"Human-approved email sent via Gmail (Msg ID: {approval.gmail_sent_message_id}). Daily response check active.",
+                )
         return approval
 
     def reject_pending_email(self, approval_id: str) -> None:
@@ -437,7 +473,8 @@ class GmailClaimSyncService:
         Poll Gmail inbox for agency replies referencing tracked Property IDs or
         claim threads. For every real incoming reply:
         1. Triggers an immediate Response Alarm.
-        2. Classifies the agency request.
+        2. Classifies the agency request and automatically advances the claim's
+           progress bar (80% Response Received or 90% Approved/Payment Issued).
         3. Prepares a tailored Automated Response Draft locked behind
            Human-in-the-Loop approval (never auto-sent!).
         """
@@ -447,9 +484,11 @@ class GmailClaimSyncService:
         new_responses: list[IncomingAgencyResponse] = []
         prepared_replies: list[PendingEmailApproval] = []
         seen_ids = {r.gmail_message_id for r in self.detected_responses}
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
         with httpx.Client(timeout=20.0) as client:
             for prop_id, claim in claims_by_property_id.items():
+                claim.last_checked_iso = now_iso
                 query_str = f'"{prop_id}" -from:me'
                 list_resp = client.get(
                     f"{GMAIL_API_BASE}/messages",
@@ -496,6 +535,20 @@ class GmailClaimSyncService:
                     self.detected_responses.append(inc)
                     new_responses.append(inc)
                     seen_ids.add(msg_id)
+
+                    # Automatically advance per-claim progress bar from agency response
+                    if thread_id:
+                        claim.gmail_thread_id = thread_id
+                    if classification == "CLAIM_APPROVED_PAYMENT":
+                        claim.advance_progress(
+                            ClaimProgressStage.APPROVED_PAYMENT,
+                            f"Agency approval/payment email detected from {sender}: {subject}",
+                        )
+                    elif claim.progress_percent < 90:
+                        claim.advance_progress(
+                            ClaimProgressStage.RESPONSE_RECEIVED,
+                            f"Agency response ({classification}) from {sender}: {subject}",
+                        )
 
                     # Trigger immediate response alarm
                     imm_alarm = ResponseAlarm(

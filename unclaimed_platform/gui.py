@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+from datetime import datetime, timezone
 import threading
 import tkinter as tk
 from decimal import Decimal
@@ -24,6 +25,7 @@ from .gmail_sync import (
     GmailClaimSyncService,
     build_pkce_auth_url,
     exchange_pkce_code_for_token,
+    is_daily_check_due,
 )
 from .importer import (
     import_records_from_csv_text,
@@ -32,16 +34,25 @@ from .importer import (
 )
 from .matching import ValidatedNameQuery, validate_name_input
 from .models import (
+    ClaimProgressStage,
     ClaimRecord,
     PathExecutionReport,
     QueryPathStatus,
+    STAGE_PROGRESS_PERCENT,
     SortOrder,
     SourceDefinition,
     sort_claim_records,
 )
 from .money import format_usd
+from .profiles import LocalProfileManager
 from .registry import ALL_SOURCES, NON_STATE_45_PATHS, PATH_CATEGORIES, SOURCE_BY_ID, US_STATE_SOURCES
-from .search_engine import CustomApiEndpointConfig, MultiWorkerSearchEngine, SearchConfig, SearchRunSummary
+from .search_engine import (
+    CustomApiEndpointConfig,
+    MultiWorkerSearchEngine,
+    SearchConfig,
+    SearchRunSummary,
+    build_direct_portal_cards,
+)
 from .vault import EphemeralSessionStore, PreviousAddress
 
 
@@ -67,16 +78,23 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("Unclaimed Property Discovery & Claim Platform — Zero-Port | RAM-Only | 100% Transparent")
-        self.geometry("1340x860")
-        self.minsize(1100, 720)
+        self.geometry("1240x820")
+        self.minsize(1024, 680)
         self.configure(bg=BG_APP)
 
-        # RAM-only session state
+        # Local profile & session state (Zero SQL / Zero Firebase)
+        self.profile_manager = LocalProfileManager()
+        self.active_profile_name: str = ""
+        self.last_daily_check_iso: str = ""
+        self.daily_check_enabled = tk.BooleanVar(value=True)
         self.session = EphemeralSessionStore()
         self.gmail = GmailClaimSyncService()
         self.search_config = SearchConfig(max_workers=48)
         self.current_query: Optional[ValidatedNameQuery] = None
         self.last_reports: list[PathExecutionReport] = []
+        self.last_selected_sources: list[SourceDefinition] = []
+        self.direct_portal_cards: list[ClaimRecord] = []
+        self.show_portal_cards_var = tk.BooleanVar(value=True)
         self.current_sort = tk.StringVar(value=SortOrder.AMOUNT_DESC.value)
         self._pkce_verifier = ""
         self._search_running = False
@@ -87,6 +105,8 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
 
         self._configure_styles()
         self._build_layout()
+        # Start automatic daily Gmail response-check ticker (runs every 60s to check if 24h elapsed)
+        self.after(10_000, self._daily_check_tick)
 
     def _configure_styles(self) -> None:
         style = ttk.Style(self)
@@ -95,7 +115,7 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
         except tk.TclError:
             pass
         style.configure("TNotebook", background=BG_APP, borderwidth=0)
-        style.configure("TNotebook.Tab", padding=(14, 8), font=("Helvetica", 10, "bold"))
+        style.configure("TNotebook.Tab", padding=(11, 7), font=("Helvetica", 9, "bold"))
         style.configure("TFrame", background=BG_SUBTLE)
         style.configure("Dark.TFrame", background=BG_APP)
         style.configure("Card.TFrame", background=BG_CARD)
@@ -105,60 +125,119 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
 
     def _build_layout(self) -> None:
         # Top Header Bar
-        header = tk.Frame(self, bg=BG_APP, padx=16, pady=10)
+        header = tk.Frame(self, bg=BG_APP, padx=14, pady=8)
         header.pack(fill=tk.X)
 
         tk.Label(
             header,
-            text="UNCLAIMED PROPERTY AUTOMATED DISCOVERY & CLAIM PLATFORM",
-            font=("Helvetica", 14, "bold"),
+            text="UNCLAIMED PROPERTY DISCOVERY & CLAIM PLATFORM",
+            font=("Helvetica", 13, "bold"),
             fg=FG_LIGHT,
             bg=BG_APP,
         ).pack(side=tk.LEFT)
 
         tk.Label(
             header,
-            text="  |  Zero Open Ports  •  RAM-Only (No SQL / No Firebase)  •  Zero Simulations",
-            font=("Helvetica", 9),
+            text="  |  Zero Open Ports • Zero SQL/Firebase • Daily Sync",
+            font=("Helvetica", 8.5),
             fg="#38BDF8",
             bg=BG_APP,
-        ).pack(side=tk.LEFT, padx=(6, 0))
+        ).pack(side=tk.LEFT, padx=(4, 0))
 
         self.wipe_btn = tk.Button(
             header,
-            text="Complete & Wipe All RAM",
+            text="Wipe Session",
             command=self._handle_secure_wipe,
             bg=ACCENT_RED,
             fg="white",
-            font=("Helvetica", 9, "bold"),
+            font=("Helvetica", 8.5, "bold"),
             relief=tk.FLAT,
-            padx=12,
+            padx=10,
             pady=4,
             cursor="hand2",
         )
         self.wipe_btn.pack(side=tk.RIGHT)
 
+        # Named Local Profile Bar (saves under the user's name)
+        prof_bar = tk.Frame(self, bg="#1E293B", padx=14, pady=5)
+        prof_bar.pack(fill=tk.X)
+
+        tk.Label(prof_bar, text="Saved User Profile:", fg=FG_LIGHT, bg="#1E293B", font=("Helvetica", 9, "bold")).pack(side=tk.LEFT, padx=(0, 6))
+        self.profile_combo = ttk.Combobox(prof_bar, width=24, values=self.profile_manager.list_profiles())
+        self.profile_combo.pack(side=tk.LEFT, padx=(0, 6))
+
+        tk.Button(
+            prof_bar,
+            text="Load Profile",
+            command=self._load_selected_profile,
+            bg=ACCENT_BLUE,
+            fg="white",
+            font=("Helvetica", 8.5, "bold"),
+            relief=tk.FLAT,
+            padx=9,
+            pady=3,
+            cursor="hand2",
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        tk.Button(
+            prof_bar,
+            text="Save Under Name",
+            command=self._save_named_profile,
+            bg=ACCENT_EMERALD,
+            fg="white",
+            font=("Helvetica", 8.5, "bold"),
+            relief=tk.FLAT,
+            padx=9,
+            pady=3,
+            cursor="hand2",
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        tk.Button(
+            prof_bar,
+            text="Delete Saved Profile",
+            command=self._delete_selected_profile,
+            bg="#64748B",
+            fg="white",
+            font=("Helvetica", 8.5),
+            relief=tk.FLAT,
+            padx=8,
+            pady=3,
+            cursor="hand2",
+        ).pack(side=tk.LEFT, padx=(0, 12))
+
+        self.profile_status_lbl = tk.Label(
+            prof_bar,
+            text="No profile loaded (Enter name & click 'Save Under Name' to persist locally)",
+            fg="#CBD5E1",
+            bg="#1E293B",
+            font=("Helvetica", 8.5),
+        )
+        self.profile_status_lbl.pack(side=tk.RIGHT)
+
         # Main Notebook Tabs
         self.notebook = ttk.Notebook(self)
-        self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+        self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=(6, 10))
 
         self.tab_search = ttk.Frame(self.notebook)
         self.tab_audit = ttk.Frame(self.notebook)
         self.tab_wizard = ttk.Frame(self.notebook)
         self.tab_vault = ttk.Frame(self.notebook)
         self.tab_gmail = ttk.Frame(self.notebook)
+        self.tab_progress = ttk.Frame(self.notebook)
 
         self.notebook.add(self.tab_search, text="1. Search & Results")
         self.notebook.add(self.tab_audit, text="2. 50 States & 45 Paths Audit")
         self.notebook.add(self.tab_wizard, text="3. Setup Wizard & Addresses")
-        self.notebook.add(self.tab_vault, text="4. Document Vault (RAM)")
-        self.notebook.add(self.tab_gmail, text="5. Gmail Sync, Approvals & Alarms")
+        self.notebook.add(self.tab_vault, text="4. Document Vault")
+        self.notebook.add(self.tab_gmail, text="5. Gmail Sync & Approvals")
+        self.notebook.add(self.tab_progress, text="6. Claim Progress & Daily Sync")
 
         self._build_search_tab()
         self._build_audit_tab()
         self._build_wizard_tab()
         self._build_vault_tab()
         self._build_gmail_tab()
+        self._build_progress_tab()
 
     # =========================================================================
     # TAB 1: SEARCH & RESULTS
@@ -168,55 +247,59 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
         top_controls.pack(fill=tk.X)
 
         # Strict First + Last Name inputs
-        tk.Label(top_controls, text="First Name (Exact):", fg=FG_LIGHT, bg=BG_PANEL, font=("Helvetica", 10, "bold")).grid(row=0, column=0, sticky="w")
+        tk.Label(top_controls, text="First Name:", fg=FG_LIGHT, bg=BG_PANEL, font=("Helvetica", 10, "bold")).grid(row=0, column=0, sticky="w")
         self.first_name_var = tk.StringVar()
-        tk.Entry(top_controls, textvariable=self.first_name_var, width=22, font=("Helvetica", 11)).grid(row=0, column=1, padx=(6, 14), pady=2)
+        e_first = tk.Entry(top_controls, textvariable=self.first_name_var, width=16, font=("Helvetica", 11))
+        e_first.grid(row=0, column=1, padx=(4, 10), pady=2)
+        e_first.bind("<Return>", lambda _e: self._start_search())
 
-        tk.Label(top_controls, text="Last Name (Exact):", fg=FG_LIGHT, bg=BG_PANEL, font=("Helvetica", 10, "bold")).grid(row=0, column=2, sticky="w")
+        tk.Label(top_controls, text="Last Name:", fg=FG_LIGHT, bg=BG_PANEL, font=("Helvetica", 10, "bold")).grid(row=0, column=2, sticky="w")
         self.last_name_var = tk.StringVar()
-        tk.Entry(top_controls, textvariable=self.last_name_var, width=22, font=("Helvetica", 11)).grid(row=0, column=3, padx=(6, 14), pady=2)
+        e_last = tk.Entry(top_controls, textvariable=self.last_name_var, width=16, font=("Helvetica", 11))
+        e_last.grid(row=0, column=3, padx=(4, 10), pady=2)
+        e_last.bind("<Return>", lambda _e: self._start_search())
 
-        tk.Label(top_controls, text="Async Workers:", fg=FG_LIGHT, bg=BG_PANEL, font=("Helvetica", 9, "bold")).grid(row=0, column=4, sticky="w")
+        tk.Label(top_controls, text="Workers:", fg=FG_LIGHT, bg=BG_PANEL, font=("Helvetica", 9, "bold")).grid(row=0, column=4, sticky="w")
         self.workers_var = tk.IntVar(value=48)
-        tk.Spinbox(top_controls, from_=4, to=64, textvariable=self.workers_var, width=5, font=("Helvetica", 10)).grid(row=0, column=5, padx=(4, 14))
+        tk.Spinbox(top_controls, from_=4, to=64, textvariable=self.workers_var, width=4, font=("Helvetica", 10)).grid(row=0, column=5, padx=(4, 10))
 
         self.search_btn = tk.Button(
             top_controls,
-            text="Run Multi-Worker Search",
+            text="Run Live Search",
             command=self._start_search,
             bg=ACCENT_BLUE,
             fg="white",
             font=("Helvetica", 10, "bold"),
             relief=tk.FLAT,
-            padx=14,
-            pady=6,
+            padx=12,
+            pady=5,
             cursor="hand2",
         )
-        self.search_btn.grid(row=0, column=6, padx=(0, 8))
+        self.search_btn.grid(row=0, column=6, padx=(0, 6))
 
         tk.Button(
             top_controls,
-            text="API Keys / Custom Paths",
+            text="API Keys (Opt)",
             command=self._open_api_keys_dialog,
             bg="#334155",
             fg="white",
             font=("Helvetica", 9, "bold"),
             relief=tk.FLAT,
-            padx=10,
-            pady=6,
+            padx=8,
+            pady=5,
             cursor="hand2",
-        ).grid(row=0, column=7, padx=(0, 8))
+        ).grid(row=0, column=7, padx=(0, 6))
 
         tk.Button(
             top_controls,
-            text="Import Verified Official Record",
+            text="Import Official Record",
             command=self._open_import_dialog,
             bg="#0F766E",
             fg="white",
             font=("Helvetica", 9, "bold"),
             relief=tk.FLAT,
-            padx=10,
-            pady=6,
+            padx=8,
+            pady=5,
             cursor="hand2",
         ).grid(row=0, column=8)
 
@@ -328,10 +411,10 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
         paned.add(results_container, weight=3)
 
         # Sorting & Totals Bar
-        sort_bar = tk.Frame(results_container, bg=BG_CARD, padx=12, pady=8, bd=1, relief=tk.SOLID)
+        sort_bar = tk.Frame(results_container, bg=BG_CARD, padx=10, pady=8, bd=1, relief=tk.SOLID)
         sort_bar.pack(fill=tk.X, pady=(0, 6))
 
-        tk.Label(sort_bar, text="Sort Results By:", bg=BG_CARD, fg=FG_DARK, font=("Helvetica", 9, "bold")).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Label(sort_bar, text="Sort:", bg=BG_CARD, fg=FG_DARK, font=("Helvetica", 9, "bold")).pack(side=tk.LEFT, padx=(0, 4))
         sort_choices = [
             ("Dollar Amount: Largest → Least", SortOrder.AMOUNT_DESC.value),
             ("Dollar Amount: Least → Largest", SortOrder.AMOUNT_ASC.value),
@@ -341,24 +424,34 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
         self.sort_combo = ttk.Combobox(
             sort_bar,
             state="readonly",
-            width=34,
+            width=30,
             values=[label for label, _ in sort_choices],
         )
         self._sort_label_to_val = {label: val for label, val in sort_choices}
         self.sort_combo.current(0)
         self.sort_combo.bind("<<ComboboxSelected>>", lambda _e: self._render_results())
-        self.sort_combo.pack(side=tk.LEFT, padx=(0, 14))
+        self.sort_combo.pack(side=tk.LEFT, padx=(0, 10))
+
+        tk.Checkbutton(
+            sort_bar,
+            text="Show Direct Official Portals",
+            variable=self.show_portal_cards_var,
+            command=self._render_results,
+            bg=BG_CARD,
+            fg=FG_SUB,
+            font=("Helvetica", 8.5),
+        ).pack(side=tk.LEFT, padx=(0, 10))
 
         self.totals_label = tk.Label(
             sort_bar,
-            text="0 Matches  |  Verified Total: $0.00  |  Est. Undisclosed Total: $0.00",
+            text="0 Live Matches  |  Verified: $0.00",
             bg=BG_CARD,
             fg=ACCENT_EMERALD,
             font=("Helvetica", 9, "bold"),
         )
         self.totals_label.pack(side=tk.RIGHT)
 
-        # Scrollable Result Cards Canvas
+        # Scrollable Result Cards Canvas (with cross-platform + Linux Kali wheel scroll)
         self.results_canvas = tk.Canvas(results_container, bg=BG_SUBTLE, highlightthickness=0)
         res_scroll = ttk.Scrollbar(results_container, orient="vertical", command=self.results_canvas.yview)
         self.results_inner = tk.Frame(self.results_canvas, bg=BG_SUBTLE)
@@ -371,6 +464,25 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
         self.results_canvas.configure(yscrollcommand=res_scroll.set)
         self.results_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         res_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        def _on_wheel(event: tk.Event) -> None:
+            if getattr(event, "num", None) == 4:
+                self.results_canvas.yview_scroll(-3, "units")
+            elif getattr(event, "num", None) == 5:
+                self.results_canvas.yview_scroll(3, "units")
+            elif getattr(event, "delta", 0):
+                self.results_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        self.results_canvas.bind("<Enter>", lambda _e: (
+            self.results_canvas.bind_all("<Button-4>", _on_wheel),
+            self.results_canvas.bind_all("<Button-5>", _on_wheel),
+            self.results_canvas.bind_all("<MouseWheel>", _on_wheel),
+        ))
+        self.results_canvas.bind("<Leave>", lambda _e: (
+            self.results_canvas.unbind_all("<Button-4>"),
+            self.results_canvas.unbind_all("<Button-5>"),
+            self.results_canvas.unbind_all("<MouseWheel>"),
+        ))
 
         self._render_results()
 
@@ -415,13 +527,14 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
             return
 
         self.current_query = query
+        self.last_selected_sources = list(selected)
         self.search_config.max_workers = max(1, min(64, int(self.workers_var.get())))
         self._search_running = True
         self.search_btn.config(state=tk.DISABLED, text="Searching Live...")
         self.progress_bar["maximum"] = len(selected)
         self.progress_bar["value"] = 0
         self.status_label.config(
-            text=f"Launching {self.search_config.max_workers} async workers across {len(selected)} selected sources for exact match '{query.display_name}'..."
+            text=f"Launching {self.search_config.max_workers} live workers (no API key required) across {len(selected)} sources for '{query.display_name}'..."
         )
 
         def _worker_thread() -> None:
@@ -445,21 +558,27 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
 
     def _on_search_complete(self, summary: SearchRunSummary) -> None:
         self._search_running = False
-        self.search_btn.config(state=tk.NORMAL, text="Run Multi-Worker Search")
+        self.search_btn.config(state=tk.NORMAL, text="Run Live Search")
 
         # Keep previously imported verified records that still match the new query
         preserved_imports = [r for r in self.session.claims if not r.source_verified_live]
         self.session.claims = summary.records + preserved_imports
         self.last_reports = summary.reports
+        self.direct_portal_cards = build_direct_portal_cards(
+            summary.query, self.last_selected_sources, summary.reports
+        )
 
         self.status_label.config(
             text=(
-                f"Completed in {summary.total_elapsed_ms} ms using {summary.workers_used} async workers — "
-                f"{len(self.session.claims)} exact match(es) across {len(summary.reports)} queried sources (Zero simulations / Zero amount filtering)."
+                f"Done in {summary.total_elapsed_ms} ms ({summary.workers_used} workers) — "
+                f"{len(self.session.claims)} verified live/imported match(es) + "
+                f"{len(self.direct_portal_cards)} direct official portal links ready."
             )
         )
         self._render_results()
         self._render_audit_table()
+        self._render_progress_tab()
+        self._auto_save_active_profile()
 
     def _render_results(self) -> None:
         for child in self.results_inner.winfo_children():
@@ -468,6 +587,11 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
         sort_label = self.sort_combo.get()
         sort_order = SortOrder(self._sort_label_to_val.get(sort_label, SortOrder.AMOUNT_DESC.value))
         sorted_claims = sort_claim_records(self.session.claims, sort_order)
+        sorted_portals = (
+            sort_claim_records(self.direct_portal_cards, sort_order)
+            if self.show_portal_cards_var.get()
+            else []
+        )
 
         verified_sum = sum(
             (c.valuation.exact_amount for c in sorted_claims if c.valuation.exact_amount is not None),
@@ -479,18 +603,18 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
         )
         self.totals_label.config(
             text=(
-                f"{len(sorted_claims)} Exact Match(es)  |  "
-                f"Verified Total: {format_usd(verified_sum)}  |  "
-                f"Est. Undisclosed Total: {format_usd(est_sum)}"
+                f"{len(sorted_claims)} Verified Match(es) | "
+                f"Exact: {format_usd(verified_sum)} | Est: {format_usd(est_sum)} | "
+                f"{len(self.direct_portal_cards)} Portals"
             )
         )
 
-        if not sorted_claims:
+        if not sorted_claims and not sorted_portals:
             empty = tk.Frame(self.results_inner, bg=BG_CARD, padx=20, pady=24, bd=1, relief=tk.SOLID)
             empty.pack(fill=tk.X, padx=4, pady=6)
             tk.Label(
                 empty,
-                text="No exact-name matches loaded yet.",
+                text="Ready to search — enter strictly First Name and Last Name above, then click Run Live Search.",
                 bg=BG_CARD,
                 fg=FG_DARK,
                 font=("Helvetica", 11, "bold"),
@@ -499,9 +623,9 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
             tk.Label(
                 empty,
                 text=(
-                    "• Run a live multi-worker search above to scan verified open-data & public federal/international endpoints.\n"
-                    "• Check Tab 2 ('50 States & 45 Paths Audit') for direct official links to CAPTCHA/SSN-gated portals.\n"
-                    "• Click 'Import Verified Official Record' to add real claims verified on state/federal portals so they flow into sorting, PDF affidavits, and Gmail drafts."
+                    "• Runs live zero-API-key queries across USASpending.gov Federal Payment Recipients, municipal/county Socrata unclaimed registries, HUD FHA Refunds, UK Bona Vacantia, Nova Scotia Unclaimed Estates, U.S. Copyright Public Records, and SEC Fair Funds.\n"
+                    "• Displays direct clickable official portal cards for every selected state & all 45 query paths that require browser/CAPTCHA/SSN verification.\n"
+                    "• Zero simulations, zero fake matches, zero dollar filtering."
                 ),
                 bg=BG_CARD,
                 fg=FG_SUB,
@@ -511,10 +635,57 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
             ).pack(fill=tk.X, pady=(6, 0))
             return
 
-        for claim in sorted_claims:
-            self._render_claim_card(claim)
+        # Section 1: Verified Live API & Imported Official Matches
+        sec1 = tk.Frame(self.results_inner, bg="#ECFDF5", padx=12, pady=6, bd=1, relief=tk.SOLID)
+        sec1.pack(fill=tk.X, padx=4, pady=(4, 4))
+        tk.Label(
+            sec1,
+            text=f"VERIFIED LIVE & IMPORTED EXACT-NAME MATCHES ({len(sorted_claims)})",
+            bg="#ECFDF5",
+            fg=ACCENT_EMERALD,
+            font=("Helvetica", 10, "bold"),
+            anchor="w",
+        ).pack(fill=tk.X)
 
-    def _render_claim_card(self, claim: ClaimRecord) -> None:
+        if sorted_claims:
+            for claim in sorted_claims:
+                self._render_claim_card(claim, is_portal_card=False)
+        else:
+            tk.Label(
+                self.results_inner,
+                text="No exact-name matches returned from open unauthenticated public APIs for this name yet. Use the Direct Official Portals below to verify CAPTCHA/SSN-gated state & federal registries and import any confirmed claims.",
+                bg=BG_CARD,
+                fg=FG_SUB,
+                font=("Helvetica", 9),
+                anchor="w",
+                justify="left",
+                wraplength=760,
+                padx=12,
+                pady=10,
+            ).pack(fill=tk.X, padx=4, pady=(0, 8))
+
+        # Section 2: Direct Official State & 45-Path Portals to Verify (100% Transparent)
+        if sorted_portals:
+            sec2 = tk.Frame(self.results_inner, bg="#EFF6FF", padx=12, pady=6, bd=1, relief=tk.SOLID)
+            sec2.pack(fill=tk.X, padx=4, pady=(10, 4))
+            tk.Label(
+                sec2,
+                text=(
+                    f"DIRECT OFFICIAL PORTALS & CUSTODIAN PATHS TO VERIFY ({len(sorted_portals)}) — "
+                    "Not Yet Verified (CAPTCHA / Auth / No Central Public API)"
+                ),
+                bg="#EFF6FF",
+                fg="#1E3A8A",
+                font=("Helvetica", 10, "bold"),
+                anchor="w",
+                wraplength=760,
+            ).pack(fill=tk.X)
+            for portal_card in sorted_portals:
+                self._render_claim_card(portal_card, is_portal_card=True)
+
+        self.results_canvas.yview_moveto(0.0)
+
+    def _render_claim_card(self, claim: ClaimRecord, is_portal_card: bool = False) -> None:
         """
         Render a single result card strictly enforcing the required left-aligned layout:
         1. Listing Title (left-aligned)
@@ -1131,6 +1302,8 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
             return
 
         self._refresh_gmail_tables()
+        self._render_progress_tab()
+        self._auto_save_active_profile()
         self.notebook.select(self.tab_gmail)
         messagebox.showinfo(
             "Staged for Human Approval",
@@ -1190,31 +1363,39 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
 
         tk.Button(dlg, text="Exchange Code & Connect Gmail", command=_exchange, bg=ACCENT_EMERALD, fg="white", relief=tk.FLAT, padx=12, pady=5).pack(pady=8)
 
-    def _poll_gmail_responses(self) -> None:
+    def _poll_gmail_responses(self, silent_if_empty: bool = False) -> None:
         if not self.gmail.is_connected:
-            messagebox.showwarning("Gmail Not Connected", "Connect Gmail with your OAuth 2.0 access token first.")
+            if not silent_if_empty:
+                messagebox.showwarning("Gmail Not Connected", "Connect Gmail with your OAuth 2.0 access token first.")
             return
         claims_map = {c.property_id: c for c in self.session.claims}
         if not claims_map:
-            messagebox.showinfo("No Tracked Claims", "Search or import claims before polling Gmail for responses.")
+            if not silent_if_empty:
+                messagebox.showinfo("No Tracked Claims", "Search or import claims before polling Gmail for responses.")
             return
         try:
             responses, prepared = self.gmail.poll_gmail_for_responses(
                 claims_map, self.session.profile, self.session.vault
             )
         except Exception as exc:
-            messagebox.showerror("Gmail Poll Error", str(exc))
+            if not silent_if_empty:
+                messagebox.showerror("Gmail Poll Error", str(exc))
             return
+
+        self.last_daily_check_iso = datetime.now(timezone.utc).isoformat()
         self._refresh_gmail_tables()
+        self._render_progress_tab()
+        self._auto_save_active_profile()
+
         if responses:
             self.bell()  # Audible OS alarm notification
             messagebox.showinfo(
                 "AGENCY RESPONSE ALARM!",
                 f"{len(responses)} new agency response(s) detected!\n"
-                f"{len(prepared)} automated prepared reply draft(s) created and locked behind Human-in-the-Loop approval.",
+                f"{len(prepared)} automated prepared reply draft(s) created (locked behind Human-in-the-Loop approval) and claim progress bars updated.",
             )
-        else:
-            messagebox.showinfo("Gmail Poll Complete", "No new agency responses matching tracked Property IDs yet.")
+        elif not silent_if_empty:
+            messagebox.showinfo("Gmail Poll Complete", "Checked Gmail — no new agency responses matching tracked Property IDs yet.")
 
     def _refresh_gmail_tables(self) -> None:
         for row in self.approval_tree.get_children():
@@ -1279,13 +1460,16 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
         )
         if not ok:
             return
+        matched_claim = next((c for c in self.session.claims if c.record_id == apr.claim_record_id), None)
         try:
-            sent = self.gmail.send_approved_email(apr.approval_id, human_confirmed=True)
+            sent = self.gmail.send_approved_email(apr.approval_id, human_confirmed=True, claim=matched_claim)
         except Exception as exc:
             messagebox.showerror("Send Blocked / Failed", str(exc))
             return
         self._refresh_gmail_tables()
         self._preview_selected_approval()
+        self._render_progress_tab()
+        self._auto_save_active_profile()
         messagebox.showinfo("Email Sent via Gmail", f"Approved email sent!\nGmail Message ID: {sent.gmail_sent_message_id}")
 
     def _reject_selected_approval(self) -> None:
@@ -1452,12 +1636,323 @@ class UnclaimedPropertyDesktopApp(tk.Tk):
         self._refresh_vault_table()
         self._refresh_gmail_tables()
         self._render_results()
+        self._render_progress_tab()
         messagebox.showinfo(
             "Session Securely Wiped",
-            f"All sensitive RAM zeroed ({stats['documents_wiped']} document(s), {stats['claims_cleared']} claim(s)). Nothing saved locally.",
+            f"All sensitive RAM zeroed ({stats['documents_wiped']} document(s), {stats['claims_cleared']} claim(s)).",
         )
 
+    # =========================================================================
+    # TAB 6: CLAIM PROGRESS BARS & DAILY EMAIL RESPONSE CHECKER
+    # =========================================================================
+    def _build_progress_tab(self) -> None:
+        wrap = tk.Frame(self.tab_progress, bg=BG_SUBTLE, padx=12, pady=10)
+        wrap.pack(fill=tk.BOTH, expand=True)
+
+        # Daily Email Check & Overall Progress Header
+        top_box = tk.Frame(wrap, bg=BG_CARD, padx=12, pady=10, bd=1, relief=tk.SOLID)
+        top_box.pack(fill=tk.X, pady=(0, 8))
+
+        row1 = tk.Frame(top_box, bg=BG_CARD)
+        row1.pack(fill=tk.X)
+        tk.Label(
+            row1,
+            text="Claim Progress Dashboard & Automated Daily Gmail Response Check",
+            bg=BG_CARD,
+            fg=FG_DARK,
+            font=("Helvetica", 11, "bold"),
+        ).pack(side=tk.LEFT)
+
+        tk.Button(
+            row1,
+            text="Check Gmail Responses Now",
+            command=lambda: self._poll_gmail_responses(silent_if_empty=False),
+            bg=ACCENT_EMERALD,
+            fg="white",
+            font=("Helvetica", 9, "bold"),
+            relief=tk.FLAT,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+        ).pack(side=tk.RIGHT)
+
+        tk.Checkbutton(
+            row1,
+            text="Auto-Check Gmail Every 24 Hours",
+            variable=self.daily_check_enabled,
+            command=self._auto_save_active_profile,
+            bg=BG_CARD,
+            fg=FG_DARK,
+            font=("Helvetica", 9),
+        ).pack(side=tk.RIGHT, padx=(0, 12))
+
+        row2 = tk.Frame(top_box, bg=BG_CARD, pady=6)
+        row2.pack(fill=tk.X)
+        tk.Label(row2, text="Overall Portfolio Recovery Progress:", bg=BG_CARD, fg=FG_SUB, font=("Helvetica", 9, "bold")).pack(side=tk.LEFT, padx=(0, 8))
+        self.overall_prog_bar = ttk.Progressbar(row2, mode="determinate", maximum=100, length=320)
+        self.overall_prog_bar.pack(side=tk.LEFT, padx=(0, 10))
+        self.overall_prog_lbl = tk.Label(row2, text="0% — 0 Tracked Claims", bg=BG_CARD, fg=ACCENT_BLUE, font=("Helvetica", 9, "bold"))
+        self.overall_prog_lbl.pack(side=tk.LEFT)
+
+        self.daily_check_status_lbl = tk.Label(
+            row2,
+            text="Last Daily Gmail Check: Never (Connect Gmail in Tab 5 to enable daily sync)",
+            bg=BG_CARD,
+            fg=FG_SUB,
+            font=("Helvetica", 8.5),
+        )
+        self.daily_check_status_lbl.pack(side=tk.RIGHT)
+
+        # Scrollable Per-Claim Progress Bars Canvas
+        self.progress_canvas = tk.Canvas(wrap, bg=BG_SUBTLE, highlightthickness=0)
+        p_scroll = ttk.Scrollbar(wrap, orient="vertical", command=self.progress_canvas.yview)
+        self.progress_inner = tk.Frame(self.progress_canvas, bg=BG_SUBTLE)
+        self.progress_inner.bind("<Configure>", lambda e: self.progress_canvas.configure(scrollregion=self.progress_canvas.bbox("all")))
+        self._progress_window = self.progress_canvas.create_window((0, 0), window=self.progress_inner, anchor="nw")
+        self.progress_canvas.bind("<Configure>", lambda e: self.progress_canvas.itemconfig(self._progress_window, width=e.width))
+        self.progress_canvas.configure(yscrollcommand=p_scroll.set)
+        self.progress_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        p_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self._render_progress_tab()
+
+    def _render_progress_tab(self) -> None:
+        if not hasattr(self, "progress_inner"):
+            return
+        for child in self.progress_inner.winfo_children():
+            child.destroy()
+
+        last_chk_txt = self.last_daily_check_iso[:19].replace("T", " ") + " UTC" if self.last_daily_check_iso else "Never"
+        self.daily_check_status_lbl.config(text=f"Last Daily Gmail Check: {last_chk_txt}")
+
+        claims = self.session.claims
+        if not claims:
+            self.overall_prog_bar["value"] = 0
+            self.overall_prog_lbl.config(text="0% — 0 Tracked Claims")
+            empty = tk.Frame(self.progress_inner, bg=BG_CARD, padx=18, pady=20, bd=1, relief=tk.SOLID)
+            empty.pack(fill=tk.X, padx=4, pady=6)
+            tk.Label(
+                empty,
+                text="No tracked claims yet. Run a Live Search or Import Verified Official Records in Tab 1 — each claim will appear here with its own 0%–100% progress bar and daily Gmail update log.",
+                bg=BG_CARD,
+                fg=FG_SUB,
+                font=("Helvetica", 9.5),
+                anchor="w",
+                wraplength=920,
+            ).pack(fill=tk.X)
+            return
+
+        avg_pct = int(sum(c.progress_percent for c in claims) / len(claims))
+        self.overall_prog_bar["value"] = avg_pct
+        self.overall_prog_lbl.config(text=f"{avg_pct}% Average Progress across {len(claims)} Tracked Claim(s)")
+
+        for claim in claims:
+            # Automatically bump from DISCOVERED (15%) -> DOCS_READY (30%) when all required docs are uploaded
+            _, missing_docs = self.session.vault.check_claim_readiness(claim)
+            if claim.progress_stage == ClaimProgressStage.DISCOVERED and not missing_docs and self.session.profile.first_name:
+                claim.advance_progress(ClaimProgressStage.DOCS_READY, "All required documents uploaded & Setup Wizard filled.")
+
+            card = tk.Frame(self.progress_inner, bg=BG_CARD, padx=14, pady=10, bd=1, relief=tk.SOLID)
+            card.pack(fill=tk.X, padx=4, pady=6)
+
+            hdr = tk.Frame(card, bg=BG_CARD)
+            hdr.pack(fill=tk.X)
+            tk.Label(hdr, text=claim.listing_title, bg=BG_CARD, fg=FG_DARK, font=("Helvetica", 11, "bold"), anchor="w").pack(side=tk.LEFT)
+            tk.Label(hdr, text=claim.valuation.format_display_line(), bg=BG_CARD, fg=ACCENT_EMERALD, font=("Helvetica", 11, "bold")).pack(side=tk.RIGHT)
+
+            # Per-claim progress bar
+            pb_row = tk.Frame(card, bg=BG_CARD, pady=6)
+            pb_row.pack(fill=tk.X)
+            pb = ttk.Progressbar(pb_row, mode="determinate", maximum=100, value=claim.progress_percent, length=420)
+            pb.pack(side=tk.LEFT, padx=(0, 10))
+            tk.Label(pb_row, text=claim.progress_label, bg=BG_CARD, fg=ACCENT_BLUE, font=("Helvetica", 9, "bold")).pack(side=tk.LEFT)
+
+            matched_prev, _ = self.session.profile.match_previous_address_for_claim(claim)
+            info_txt = (
+                f"Property ID: {claim.property_id}  |  Difficulty: {claim.difficulty.label}  |  "
+                f"Last Gmail Check: {claim.last_checked_iso or 'Pending'}  |  "
+                f"Pre-Filled Prior Address: {matched_prev.formatted_one_line() if matched_prev else 'None set'}"
+            )
+            tk.Label(card, text=info_txt, bg=BG_SUBTLE, fg=FG_SUB, font=("Helvetica", 8.5), anchor="w", padx=6, pady=4).pack(fill=tk.X, pady=(2, 6))
+
+            if claim.progress_history:
+                hist_lines = [f"• [{ev.timestamp_iso}] {ev.stage}: {ev.summary}" for ev in claim.progress_history[-4:]]
+                tk.Label(card, text="\n".join(hist_lines), bg=BG_CARD, fg=FG_SUB, font=("Helvetica", 8), anchor="w", justify="left").pack(fill=tk.X, pady=(0, 6))
+
+            actions = tk.Frame(card, bg=BG_CARD)
+            actions.pack(fill=tk.X)
+            tk.Button(
+                actions,
+                text="Mark Submitted on Portal (65%)",
+                command=lambda c=claim: self._advance_claim_stage(c, ClaimProgressStage.SUBMITTED, "Marked submitted via official portal."),
+                bg=ACCENT_BLUE,
+                fg="white",
+                font=("Helvetica", 8.5, "bold"),
+                relief=tk.FLAT,
+                padx=8,
+                pady=3,
+            ).pack(side=tk.LEFT, padx=(0, 6))
+            tk.Button(
+                actions,
+                text="Mark Approved / Payment Issued (90%)",
+                command=lambda c=claim: self._advance_claim_stage(c, ClaimProgressStage.APPROVED_PAYMENT, "Agency approved claim / payment issued."),
+                bg="#0F766E",
+                fg="white",
+                font=("Helvetica", 8.5, "bold"),
+                relief=tk.FLAT,
+                padx=8,
+                pady=3,
+            ).pack(side=tk.LEFT, padx=(0, 6))
+            tk.Button(
+                actions,
+                text="Mark Funds Received (100%)",
+                command=lambda c=claim: self._advance_claim_stage(c, ClaimProgressStage.PAID_CLOSED, "Funds received and claim closed."),
+                bg=ACCENT_EMERALD,
+                fg="white",
+                font=("Helvetica", 8.5, "bold"),
+                relief=tk.FLAT,
+                padx=8,
+                pady=3,
+            ).pack(side=tk.LEFT, padx=(0, 6))
+            tk.Button(
+                actions,
+                text="Affidavit PDF",
+                command=lambda c=claim: self._export_affidavit_pdf(c),
+                bg="#334155",
+                fg="white",
+                font=("Helvetica", 8.5),
+                relief=tk.FLAT,
+                padx=8,
+                pady=3,
+            ).pack(side=tk.LEFT)
+
+    def _advance_claim_stage(self, claim: ClaimRecord, stage: ClaimProgressStage, note: str) -> None:
+        claim.advance_progress(stage, note)
+        self._render_progress_tab()
+        self._auto_save_active_profile()
+
+    def _daily_check_tick(self) -> None:
+        """Runs every 60 seconds; automatically polls Gmail once every 24 hours when connected."""
+        try:
+            if (
+                self.daily_check_enabled.get()
+                and self.gmail.is_connected
+                and self.session.claims
+                and is_daily_check_due(self.last_daily_check_iso, interval_hours=24)
+            ):
+                self._poll_gmail_responses(silent_if_empty=True)
+        finally:
+            self.after(60_000, self._daily_check_tick)
+
+    # =========================================================================
+    # NAMED LOCAL USER PROFILES (NO SQL / NO FIREBASE)
+    # =========================================================================
+    def _resolve_profile_name(self) -> str:
+        typed = self.profile_combo.get().strip()
+        if typed:
+            return typed
+        if self.session.profile.full_legal_name.strip():
+            return self.session.profile.full_legal_name.strip()
+        fn = self.first_name_var.get().strip()
+        ln = self.last_name_var.get().strip()
+        if fn and ln:
+            return f"{fn} {ln}"
+        return self.active_profile_name
+
+    def _save_named_profile(self) -> None:
+        # Sync current wizard inputs before saving
+        for key, var in self.wiz_vars.items():
+            if var.get().strip():
+                setattr(self.session.profile, key, var.get().strip())
+        pname = self._resolve_profile_name()
+        if not pname:
+            messagebox.showwarning("Profile Name Needed", "Enter your First & Last Name (or type a profile name) before saving.")
+            return
+        try:
+            saved_path = self.profile_manager.save_profile(
+                profile_name=pname,
+                session=self.session,
+                gmail=self.gmail,
+                last_daily_check_iso=self.last_daily_check_iso,
+                daily_check_enabled=self.daily_check_enabled.get(),
+            )
+        except Exception as exc:
+            messagebox.showerror("Profile Save Failed", str(exc))
+            return
+        self.active_profile_name = pname
+        self.profile_combo["values"] = self.profile_manager.list_profiles()
+        self.profile_combo.set(pname)
+        self.profile_status_lbl.config(text=f"Saved Profile: {pname} ({saved_path.parent})")
+        messagebox.showinfo("Profile Saved Locally", f"Saved complete profile under '{pname}' at:\n{saved_path}")
+
+    def _auto_save_active_profile(self) -> None:
+        if not self.active_profile_name:
+            return
+        try:
+            self.profile_manager.save_profile(
+                profile_name=self.active_profile_name,
+                session=self.session,
+                gmail=self.gmail,
+                last_daily_check_iso=self.last_daily_check_iso,
+                daily_check_enabled=self.daily_check_enabled.get(),
+            )
+        except Exception:
+            pass
+
+    def _load_selected_profile(self) -> None:
+        pname = self.profile_combo.get().strip()
+        if not pname:
+            messagebox.showwarning("Select a Profile", "Choose a saved profile name from the dropdown first.")
+            return
+        try:
+            meta = self.profile_manager.load_profile(pname, self.session, self.gmail)
+        except Exception as exc:
+            messagebox.showerror("Profile Load Failed", str(exc))
+            return
+
+        self.active_profile_name = meta["profile_display_name"]
+        self.last_daily_check_iso = meta.get("last_daily_check_iso", "")
+        self.daily_check_enabled.set(bool(meta.get("daily_check_enabled", True)))
+
+        # Populate Wizard + Search Name fields + Previous Addresses list
+        for key, var in self.wiz_vars.items():
+            var.set(str(getattr(self.session.profile, key, "") or ""))
+        if self.session.profile.first_name:
+            self.first_name_var.set(self.session.profile.first_name)
+        if self.session.profile.last_name:
+            self.last_name_var.set(self.session.profile.last_name)
+
+        self.prev_addr_listbox.delete(0, tk.END)
+        for addr in self.session.profile.previous_addresses:
+            self.prev_addr_listbox.insert(tk.END, addr.formatted_one_line())
+
+        self._refresh_vault_table()
+        self._refresh_gmail_tables()
+        self._render_results()
+        self._render_progress_tab()
+        self.profile_status_lbl.config(
+            text=f"Loaded Profile: {self.active_profile_name} ({meta['claims_loaded']} claims, {meta['documents_loaded']} docs)"
+        )
+
+    def _delete_selected_profile(self) -> None:
+        pname = self.profile_combo.get().strip() or self.active_profile_name
+        if not pname:
+            return
+        ok = messagebox.askyesno(
+            "Securely Delete Saved Profile",
+            f"Overwrite and permanently delete the local profile folder for '{pname}'?",
+        )
+        if not ok:
+            return
+        self.profile_manager.delete_profile(pname)
+        if self.active_profile_name == pname:
+            self.active_profile_name = ""
+        self.profile_combo["values"] = self.profile_manager.list_profiles()
+        self.profile_combo.set("")
+        self.profile_status_lbl.config(text=f"Deleted saved profile '{pname}'.")
+
     def _wipe_on_exit(self) -> None:
+        self._auto_save_active_profile()
         self.session.wipe_all()
         self.gmail.wipe_all()
 
