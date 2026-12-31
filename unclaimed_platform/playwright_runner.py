@@ -294,9 +294,11 @@ class GuestPlaywrightRunner:
         self,
         per_captcha_timeout_sec: int = 120,
         page_timeout_ms: int = 25000,
+        inter_captcha_sleep_sec: int = 10,
     ) -> None:
         self.per_captcha_timeout_sec = per_captcha_timeout_sec
         self.page_timeout_ms = page_timeout_ms
+        self.inter_captcha_sleep_sec = max(0, int(inter_captcha_sleep_sec))
         self._skip_current_event = threading.Event()
         self._cancel_event = threading.Event()
 
@@ -462,6 +464,19 @@ class GuestPlaywrightRunner:
                     except Exception:
                         pass
                     captcha_queue.pop(0)
+
+                    # 10-second pacing sleep between consecutive CAPTCHA tabs
+                    if captcha_queue and self.inter_captcha_sleep_sec > 0 and not self._cancel_event.is_set():
+                        next_name = captcha_queue[0][0].name
+                        for remaining_sec in range(self.inter_captcha_sleep_sec, 0, -1):
+                            if self._cancel_event.is_set():
+                                break
+                            _emit(
+                                "CAPTCHA_QUEUE",
+                                f"Pausing {remaining_sec}s before next CAPTCHA tab ({next_name}) — {len(captcha_queue)} left in queue...",
+                                next_name,
+                            )
+                            await asyncio.sleep(1)
 
                 _emit(
                     "COMPLETE",

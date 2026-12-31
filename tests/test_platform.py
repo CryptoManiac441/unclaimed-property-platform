@@ -536,6 +536,10 @@ def test_guest_playwright_dynamic_state_routing() -> None:
     holdout_ids = {t.target_id for t in all_st[1:]}
     assert holdout_ids == {f"STATE-{c}" for c in HOLDOUT_STATE_PORTALS}
 
+    # 4. Verify 10-second sleep between consecutive CAPTCHA tabs is enabled by default
+    from unclaimed_platform.playwright_runner import GuestPlaywrightRunner
+    assert GuestPlaywrightRunner().inter_captcha_sleep_sec == 10
+
 
 
 
